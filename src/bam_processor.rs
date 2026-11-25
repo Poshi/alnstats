@@ -1,17 +1,21 @@
+use crate::alignment_reader::AlignmentReader;
 use crate::bam_stats_collector::BamStatsCollector;
 use crate::cli::{Aggregation, Args};
 use crate::constants::{RECORDS_LOG_INTERVAL, ReadGroupTag, UNKNOWN};
 use crate::error::AppError;
-use crate::stats_context::StatsContext;
+use crate::record_view::{RecordScratch, RecordView, TagValue};
+use crate::stats_context::{IndexedFasta, StatsContext};
 use log::{info, trace, warn};
 
 use noodles::fasta::Repository;
 use noodles::fasta::io::indexed_reader;
 use noodles::fasta::repository::adapters::IndexedReader;
 use noodles::sam::Header;
+#[cfg(test)]
 use noodles::sam::alignment::Record;
-use noodles::sam::alignment::record::data::field::{Tag, Value};
-use noodles_util::alignment::io::reader::Builder;
+use noodles::sam::alignment::record::data::field::Tag;
+#[cfg(test)]
+use noodles::sam::alignment::record::data::field::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -43,15 +47,20 @@ fn get_read_groups(header: &Header) -> HashMap<String, HashMap<String, String>> 
         .collect()
 }
 
+/// Call `f` with the read group of the record, without allocating it.
+#[cfg(test)]
+fn with_rg_tag<T>(record: &dyn Record, f: impl FnOnce(Option<&str>) -> T) -> T {
+    let data = record.data();
+    let rg = match data.get(&Tag::READ_GROUP) {
+        Some(Ok(Value::String(s))) => std::str::from_utf8(s).ok(),
+        _ => None, // RG should always be a String, but just in case
+    };
+    f(rg)
+}
+
+#[cfg(test)]
 fn get_rg_tag(record: &dyn Record) -> Option<String> {
-    record
-        .data()
-        .get(&Tag::READ_GROUP)
-        .and_then(Result::ok)
-        .and_then(|value| match value {
-            Value::String(s) => Some(s.to_string()),
-            _ => None, // RG should always be a String, but just in case
-        })
+    with_rg_tag(record, |rg| rg.map(str::to_string))
 }
 
 fn get_rg_info<'a>(rg_map: Option<&'a HashMap<String, String>>, tag: &str) -> String {
@@ -66,24 +75,30 @@ pub type StatsPerKey = HashMap<AggregationKey, BamStatsCollector>;
 
 fn process_single_record(
     stats_per_rg: &mut StatsPerRG,
-    record: &dyn Record,
+    view: &RecordView<'_>,
     args: &Args,
     ctx: &StatsContext,
 ) {
-    let rg_id = get_rg_tag(record).unwrap_or_else(|| UNKNOWN.to_string());
+    let [rg] = view.tags([Tag::READ_GROUP]);
+    let rg_id = rg
+        .as_ref()
+        .and_then(TagValue::as_bytes)
+        .and_then(|rg| std::str::from_utf8(rg).ok())
+        .unwrap_or(UNKNOWN);
 
+    if !stats_per_rg.contains_key(rg_id) {
+        stats_per_rg.insert(rg_id.to_string(), BamStatsCollector::new(args, ctx));
+    }
     let collector = stats_per_rg
-        .entry(rg_id)
-        .or_insert_with(|| BamStatsCollector::new(args, ctx));
+        .get_mut(rg_id)
+        .expect("collector just inserted");
 
-    if let Err(e) = collector.add_record(record) {
+    if let Err(e) = collector.add_view(view) {
         warn!("Error processing record: {}", e);
     }
 }
 
 pub fn process_bam(aln_filename: &String, args: &Args) -> Result<(Header, StatsPerRG), AppError> {
-    let mut builder = Builder::default();
-
     let repository = match &args.fasta {
         Some(fasta) => Some(
             indexed_reader::Builder::default()
@@ -94,25 +109,28 @@ pub fn process_bam(aln_filename: &String, args: &Args) -> Result<(Header, StatsP
         None => None,
     };
 
-    if let Some(repository) = &repository {
-        builder = builder.set_reference_sequence_repository(repository.clone());
-    }
-
     // Open input file
     trace!("Opening input file: {aln_filename}");
-    let mut reader = builder.build_from_path(aln_filename)?;
+    let mut reader = AlignmentReader::open(
+        aln_filename,
+        repository.as_ref(),
+        args.decompression_threads(),
+    )?;
 
     // Read the header to position the file pointer
     trace!("Reading alignment header...");
     let header = reader.read_header()?;
 
-    // The repository caches every sequence it loads (the whole genome for a CRAM
-    // file), so it is emptied each time the input moves to another reference sequence
-    let repository_to_clear = repository.clone();
+    // The repository (used to decode CRAM files) caches every sequence it loads, so
+    // it is emptied each time the input moves to another reference sequence
     let mut current_reference_id = None;
 
-    // Statistics comparing against the reference get their own handle to it
-    let ctx = StatsContext::new(Arc::new(header.clone()), repository);
+    // Statistics comparing against the reference read the FASTA file on their own
+    let fasta = match &args.fasta {
+        Some(fasta) => Some(IndexedFasta::open(fasta)?),
+        None => None,
+    };
+    let ctx = StatsContext::new(Arc::new(header.clone()), fasta);
 
     let mut stats_per_rg: StatsPerRG = HashMap::new();
 
@@ -132,11 +150,15 @@ pub fn process_bam(aln_filename: &String, args: &Args) -> Result<(Header, StatsP
 
     // Traverse input file while filling in the stats
     trace!("Processing alignment records...");
-    for (i, rec) in reader.records(&header).enumerate() {
+    // Every collector has the same statistics, so they all need the same fields
+    let needs = BamStatsCollector::new(args, &ctx).needs();
+    let mut scratch = RecordScratch::default();
+    reader.for_each_record(&header, |rec| {
         match rec {
             Ok(record) => {
-                if let Some(repository) = &repository_to_clear {
+                if let Some(repository) = &repository {
                     let reference_id = record
+                        .as_dyn()
                         .reference_sequence_id(&header)
                         .transpose()
                         .ok()
@@ -146,9 +168,12 @@ pub fn process_bam(aln_filename: &String, args: &Args) -> Result<(Header, StatsP
                         current_reference_id = reference_id;
                     }
                 }
-                process_single_record(&mut stats_per_rg, &record, args, &ctx)
+                match scratch.view(record, needs) {
+                    Ok(view) => process_single_record(&mut stats_per_rg, &view, args, &ctx),
+                    Err(e) => warn!("Error decoding record {total_records}: {e}"),
+                }
             }
-            Err(e) => warn!("Error reading record {i}: {e}"),
+            Err(e) => warn!("Error reading record {total_records}: {e}"),
         }
 
         total_records += 1;
@@ -172,7 +197,7 @@ pub fn process_bam(aln_filename: &String, args: &Args) -> Result<(Header, StatsP
             last_log_instant = now;
             last_log_records = total_records;
         }
-    }
+    });
 
     let total_elapsed = start_instant.elapsed();
     let total_elapsed_secs = total_elapsed.as_secs_f64();

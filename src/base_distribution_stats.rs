@@ -2,8 +2,8 @@
 
 use crate::constants::StatisticKind;
 use crate::error::AppError;
+use crate::record_view::{Needs, RecordView};
 use crate::statistic::Statistic;
-use noodles::sam::alignment::Record;
 use serde::Serialize;
 use std::ops::AddAssign;
 
@@ -13,15 +13,23 @@ const N_BASES: usize = 5;
 /// Base counts for each cycle, indexed by the 0-based cycle.
 pub type CycleCounts = Vec<[u64; N_BASES]>;
 
+/// Category index (A, C, G, T, N/other) of every byte value.
+static BASE_INDEX: [u8; 256] = {
+    let mut table = [4u8; 256];
+    table[b'A' as usize] = 0;
+    table[b'a' as usize] = 0;
+    table[b'C' as usize] = 1;
+    table[b'c' as usize] = 1;
+    table[b'G' as usize] = 2;
+    table[b'g' as usize] = 2;
+    table[b'T' as usize] = 3;
+    table[b't' as usize] = 3;
+    table
+};
+
 /// Map a base to its category index (A, C, G, T, N/other).
 fn base_index(base: u8) -> usize {
-    match base {
-        b'A' | b'a' => 0,
-        b'C' | b'c' => 1,
-        b'G' | b'g' => 2,
-        b'T' | b't' => 3,
-        _ => 4,
-    }
+    usize::from(BASE_INDEX[usize::from(base)])
 }
 
 /// Add `rhs` into `lhs`, growing `lhs` if needed.
@@ -36,21 +44,26 @@ fn add_cycle_counts(lhs: &mut CycleCounts, rhs: &CycleCounts) {
     }
 }
 
-/// Count the bases of a record per sequencing cycle.
+/// Count the bases of a read per sequencing cycle.
 ///
 /// As Picard does, bases are counted as stored in the record (no complement),
 /// but the cycle is reversed for reads aligned to the negative strand.
-pub(crate) fn count_bases_by_cycle(counts: &mut CycleCounts, record: &dyn Record, reverse: bool) {
-    let sequence = record.sequence();
-    let length = sequence.len();
+pub(crate) fn count_bases_by_cycle(counts: &mut CycleCounts, bases: &[u8], reverse: bool) {
+    let length = bases.len();
 
     if counts.len() < length {
         counts.resize(length, [0; N_BASES]);
     }
 
-    for (i, base) in sequence.iter().enumerate() {
-        let cycle = if reverse { length - 1 - i } else { i };
-        counts[cycle][base_index(base)] += 1;
+    let counts = &mut counts[..length];
+    if reverse {
+        for (cycle_counts, &base) in counts.iter_mut().rev().zip(bases) {
+            cycle_counts[base_index(base)] += 1;
+        }
+    } else {
+        for (cycle_counts, &base) in counts.iter_mut().zip(bases) {
+            cycle_counts[base_index(base)] += 1;
+        }
     }
 }
 
@@ -129,8 +142,15 @@ impl BaseDistributionByCycleStats {
 }
 
 impl Statistic for BaseDistributionByCycleStats {
-    fn add_record(&mut self, record: &dyn Record) -> Result<(), AppError> {
-        let flags = record.flags()?;
+    fn needs(&self) -> Needs {
+        Needs {
+            bases: true,
+            ..Default::default()
+        }
+    }
+
+    fn add_view(&mut self, view: &RecordView<'_>) -> Result<(), AppError> {
+        let flags = view.flags;
 
         if flags.is_secondary() || flags.is_supplementary() {
             return Ok(());
@@ -143,7 +163,7 @@ impl Statistic for BaseDistributionByCycleStats {
             &mut self.first_end
         };
 
-        count_bases_by_cycle(counts, record, flags.is_reverse_complemented());
+        count_bases_by_cycle(counts, view.bases, flags.is_reverse_complemented());
 
         Ok(())
     }

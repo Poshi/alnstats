@@ -1,8 +1,8 @@
 use crate::cigar_ext::CigarExt;
 use crate::constants::StatisticKind;
 use crate::error::AppError;
+use crate::record_view::RecordView;
 use crate::statistic::Statistic;
-use noodles::sam::alignment::Record;
 use serde::Serialize;
 use std::ops::AddAssign;
 
@@ -15,7 +15,8 @@ pub struct SEYieldStats {
 }
 
 impl Statistic for SEYieldStats {
-    fn add_record(&mut self, record: &dyn Record) -> Result<(), AppError> {
+    fn add_view(&mut self, view: &RecordView<'_>) -> Result<(), AppError> {
+        let record = view.record;
         let seq_length = record.sequence().len() as u64;
 
         self.n_reads += 1;
@@ -63,8 +64,8 @@ pub struct PEYieldStats {
 }
 
 impl Statistic for PEYieldStats {
-    fn add_record(&mut self, record: &dyn Record) -> Result<(), AppError> {
-        let flags = record.flags()?;
+    fn add_view(&mut self, view: &RecordView<'_>) -> Result<(), AppError> {
+        let flags = view.flags;
 
         if flags.is_supplementary() || flags.is_secondary() {
             return Ok(());
@@ -75,21 +76,21 @@ impl Statistic for PEYieldStats {
             if flags.is_first_segment() {
                 if flags.is_last_segment() {
                     // Both flags set: this is a middle segment in a linear template
-                    self.other.add_record(record)?;
+                    self.other.add_view(view)?;
                 } else {
                     // Only first segment set: this is the first end of a multiple segment read in a linear template
-                    self.first_end.add_record(record)?;
+                    self.first_end.add_view(view)?;
                 }
             } else if flags.is_last_segment() {
                 // Only last segment set: this is the last end of a multiple segment read in a linear template
-                self.second_end.add_record(record)?;
+                self.second_end.add_view(view)?;
             } else {
                 // No flags set: this is a non-linear template or the data have been lost
-                self.singleton.add_record(record)?;
+                self.singleton.add_view(view)?;
             }
         } else {
             // Here we have the reads of technologies that perform a single read in a template
-            self.singleton.add_record(record)?;
+            self.singleton.add_view(view)?;
         }
 
         Ok(())

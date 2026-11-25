@@ -1,3 +1,4 @@
+mod alignment_reader;
 mod alignment_summary_stats;
 mod bam_processor;
 mod bam_stats_collector;
@@ -10,6 +11,7 @@ mod error;
 mod histogram;
 mod insert_size_stats;
 mod math;
+mod record_view;
 mod statistic;
 mod stats_context;
 mod writer;

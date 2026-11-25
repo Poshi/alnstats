@@ -18,15 +18,16 @@ use std::sync::{Arc, LazyLock};
 use noodles::sam::Header;
 use noodles::sam::alignment::Record;
 use noodles::sam::alignment::record::Flags;
+use noodles::sam::alignment::record::cigar::Op;
 use noodles::sam::alignment::record::cigar::op::Kind;
 use noodles::sam::alignment::record::data::field::Tag;
 use serde::Serialize;
 
-use crate::cigar_ext::CigarExt;
 use crate::constants::StatisticKind;
 use crate::error::AppError;
 use crate::histogram::Histogram;
 use crate::insert_size_stats::{PairOrientation, pair_orientation};
+use crate::record_view::{Needs, RecordView, TagValue};
 use crate::statistic::Statistic;
 use crate::stats_context::{ReferenceCache, StatsContext};
 
@@ -86,35 +87,47 @@ static ADAPTER_KMERS: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
     kmers
 });
 
-/// IUPAC bit mask of a base, as htsjdk `SequenceUtil` defines it (0 for anything else).
-fn base_mask(base: u8) -> u8 {
+/// IUPAC bit mask of every byte, as htsjdk `SequenceUtil` defines it (0 for anything else).
+static BASE_MASKS: [u8; 256] = {
     const A: u8 = 1;
     const C: u8 = 2;
     const G: u8 = 4;
     const T: u8 = 8;
-    match base.to_ascii_uppercase() {
-        b'A' => A,
-        b'C' => C,
-        b'G' => G,
-        b'T' => T,
-        b'M' => A | C,
-        b'R' => A | G,
-        b'W' => A | T,
-        b'S' => C | G,
-        b'Y' => C | T,
-        b'K' => G | T,
-        b'V' => A | C | G,
-        b'H' => A | C | T,
-        b'D' => A | G | T,
-        b'B' => C | G | T,
-        b'N' | b'.' => A | C | G | T,
-        _ => 0,
+    let mut masks = [0u8; 256];
+    let codes: [(u8, u8); 16] = [
+        (b'A', A),
+        (b'C', C),
+        (b'G', G),
+        (b'T', T),
+        (b'M', A | C),
+        (b'R', A | G),
+        (b'W', A | T),
+        (b'S', C | G),
+        (b'Y', C | T),
+        (b'K', G | T),
+        (b'V', A | C | G),
+        (b'H', A | C | T),
+        (b'D', A | G | T),
+        (b'B', C | G | T),
+        (b'N', A | C | G | T),
+        (b'.', A | C | G | T),
+    ];
+    let mut i = 0;
+    while i < codes.len() {
+        let (code, mask) = codes[i];
+        masks[code as usize] = mask;
+        masks[code.to_ascii_lowercase() as usize] = mask;
+        i += 1;
     }
-}
+    masks
+};
 
 /// Port of htsjdk `SequenceUtil.basesEqual`: case insensitive, IUPAC aware.
+#[inline]
 fn bases_equal(lhs: u8, rhs: u8) -> bool {
-    lhs < 127 && rhs < 127 && base_mask(lhs) == base_mask(rhs)
+    // htsjdk only knows the 7-bit ASCII range
+    (lhs == rhs && lhs < 127)
+        || (lhs < 127 && rhs < 127 && BASE_MASKS[usize::from(lhs)] == BASE_MASKS[usize::from(rhs)])
 }
 
 /// Port of htsjdk `SequenceUtil.complement`.
@@ -193,22 +206,94 @@ fn mapping_quality(record: &dyn Record) -> Result<u8, AppError> {
         .map_or(MISSING_MAPPING_QUALITY, |mq| mq.get()))
 }
 
-fn has_tag(record: &dyn Record, tag: Tag) -> bool {
-    record.data().get(&tag).is_some()
+/// The tags used by the alignment summary metrics, found in a single scan.
+#[derive(Debug, Default, PartialEq)]
+struct Tags<'a> {
+    /// `XN:i:1`: Illumina noise read.
+    noise: bool,
+    /// `MQ`: mate mapping quality.
+    mate_mapping_quality: Option<i64>,
+    /// `SA`: the read has supplementary alignments.
+    supplementary_alignments: bool,
+    /// `MC`: mate CIGAR.
+    mate_cigar: Option<TagValue<'a>>,
 }
 
-fn int_tag(record: &dyn Record, tag: Tag) -> Option<i64> {
-    record
-        .data()
-        .get(&tag)
-        .and_then(Result::ok)
-        .and_then(|value| value.as_int())
+const NOISE_TAG: Tag = Tag::new(b'X', b'N');
+
+fn scan_tags<'a>(view: &'a RecordView<'_>) -> Tags<'a> {
+    let [noise, mate_mapq, sa, mate_cigar] = view.tags([
+        NOISE_TAG,
+        Tag::MATE_MAPPING_QUALITY,
+        Tag::OTHER_ALIGNMENTS,
+        Tag::MATE_CIGAR,
+    ]);
+    Tags {
+        noise: noise.and_then(|value| value.as_int()) == Some(1),
+        mate_mapping_quality: mate_mapq.and_then(|value| value.as_int()),
+        supplementary_alignments: sa.is_some(),
+        mate_cigar,
+    }
+}
+
+/// Everything the metrics need from a CIGAR, computed in a single pass.
+#[derive(Debug, Default, PartialEq)]
+struct CigarSummary {
+    /// Read bases that are not clipped (`M`, `I`, `=`, `X`).
+    unclipped_bases: u64,
+    soft_clipped_bases: u64,
+    hard_clipped_bases: u64,
+    indel_events: u64,
+    /// Port of Picard `get3PrimeSoftClippedBases`.
+    three_prime_soft_clipped_bases: u64,
+}
+
+fn summarize_cigar(cigar: &[Op], is_reverse: bool) -> CigarSummary {
+    let mut summary = CigarSummary::default();
+
+    for op in cigar {
+        let len = op.len() as u64;
+        match op.kind() {
+            Kind::Match | Kind::SequenceMatch | Kind::SequenceMismatch => {
+                summary.unclipped_bases += len
+            }
+            Kind::Insertion => {
+                summary.unclipped_bases += len;
+                summary.indel_events += 1;
+            }
+            Kind::Deletion => summary.indel_events += 1,
+            Kind::SoftClip => summary.soft_clipped_bases += len,
+            Kind::HardClip => summary.hard_clipped_bases += len,
+            Kind::Skip | Kind::Pad => {}
+        }
+    }
+
+    // Soft clips found after a non clipping operation, walking towards the 3' end
+    let mut found_non_clipping = false;
+    let mut walk = |op: &Op| {
+        let is_clipping = matches!(op.kind(), Kind::SoftClip | Kind::HardClip);
+        if !is_clipping {
+            found_non_clipping = true;
+        } else if found_non_clipping && op.kind() == Kind::SoftClip {
+            summary.three_prime_soft_clipped_bases += op.len() as u64;
+        }
+    };
+    if is_reverse {
+        cigar.iter().rev().for_each(&mut walk);
+    } else {
+        cigar.iter().for_each(&mut walk);
+    }
+
+    summary
 }
 
 /// Port of Picard `ChimeraUtil.isChimeric` for a mapped pair.
 fn is_chimeric_pair(
     record: &dyn Record,
+    cigar: &[Op],
     header: &Header,
+    has_supplementary_alignments: bool,
+    mate_cigar: Option<&[u8]>,
     max_insert_size: u64,
 ) -> Result<bool, AppError> {
     let insert_size = u64::from(record.template_length()?.unsigned_abs());
@@ -217,8 +302,8 @@ fn is_chimeric_pair(
 
     Ok(insert_size > max_insert_size
         || reference_id != mate_reference_id
-        || !EXPECTED_ORIENTATIONS.contains(&pair_orientation(record)?)
-        || has_tag(record, Tag::OTHER_ALIGNMENTS))
+        || !EXPECTED_ORIENTATIONS.contains(&pair_orientation(record, cigar, mate_cigar)?)
+        || has_supplementary_alignments)
 }
 
 /// Metrics of a single category of reads.
@@ -254,63 +339,65 @@ struct AsmCategory {
 }
 
 impl AsmCategory {
-    fn add_record(
+    fn add_view(
         &mut self,
-        record: &dyn Record,
-        flags: Flags,
+        view: &RecordView<'_>,
         header: &Header,
         reference: Option<&[u8]>,
         max_insert_size: u64,
     ) -> Result<(), AppError> {
-        let bases: Vec<u8> = record.sequence().iter().collect();
+        let flags = view.flags;
+        let mapq = mapping_quality(view.record)?;
+        let cigar = summarize_cigar(view.cigar, flags.is_reverse_complemented());
 
-        self.collect_read_data(record, flags, header, &bases, max_insert_size)?;
-        self.collect_quality_data(record, flags, &bases, reference)?;
+        self.collect_read_data(view, mapq, &cigar, header, max_insert_size)?;
+        self.collect_quality_data(view, mapq, &cigar, reference)?;
 
         Ok(())
     }
 
     fn collect_read_data(
         &mut self,
-        record: &dyn Record,
-        flags: Flags,
+        view: &RecordView<'_>,
+        mapq: u8,
+        cigar: &CigarSummary,
         header: &Header,
-        bases: &[u8],
         max_insert_size: u64,
     ) -> Result<(), AppError> {
+        let flags = view.flags;
+        let bases = view.bases;
+
         self.total_reads += 1;
 
         if flags.is_qc_fail() {
             return Ok(());
         }
 
+        let tags = scan_tags(view);
+
         self.pf_reads += 1;
-        if int_tag(record, Tag::new(b'X', b'N')) == Some(1) {
+        if tags.noise {
             self.pf_noise_reads += 1;
         }
 
         // Read lengths (and thus the clipping denominators) are only for PF reads
         self.read_length_histogram.increment(bases.len() as u64);
-
-        let mapq = mapping_quality(record)?;
-        let cigar = record.cigar();
-        self.pf_aligned_query_bases += u64::from(cigar.query_alignment_length());
+        self.pf_aligned_query_bases += cigar.unclipped_bases;
 
         if is_adapter(flags, mapq, bases) {
             self.adapter_reads += 1;
         }
 
-        self.hard_clipped_bases += u64::from(cigar.total_of(Kind::HardClip));
+        self.hard_clipped_bases += cigar.hard_clipped_bases;
 
         if flags.is_unmapped() {
             return Ok(());
         }
 
-        self.soft_clipped_bases += u64::from(cigar.total_of(Kind::SoftClip));
-        let three_prime = cigar.three_prime_soft_clip(flags.is_reverse_complemented());
-        if three_prime > 0 {
+        self.soft_clipped_bases += cigar.soft_clipped_bases;
+        if cigar.three_prime_soft_clipped_bases > 0 {
             self.reads_with_3prime_softclip += 1;
-            self.bases_3prime_softclip += u64::from(three_prime);
+            self.bases_3prime_softclip += cigar.three_prime_soft_clipped_bases;
         }
 
         self.pf_reads_aligned += 1;
@@ -325,21 +412,27 @@ impl AsmCategory {
             self.reads_aligned_in_pairs += 1;
 
             // Both ends must have a good mapping quality (when the mate one is known)
-            let mate_mapq = int_tag(record, Tag::MATE_MAPPING_QUALITY);
-            let both_hq = mate_mapq.is_none_or(|mate_mapq| {
+            let both_hq = tags.mate_mapping_quality.is_none_or(|mate_mapq| {
                 mate_mapq >= i64::from(MAPPING_QUALITY_THRESHOLD)
                     && mapq >= MAPPING_QUALITY_THRESHOLD
             });
             if both_hq {
                 self.chimeras_denominator += 1;
-                if is_chimeric_pair(record, header, max_insert_size)? {
+                if is_chimeric_pair(
+                    view.record,
+                    view.cigar,
+                    header,
+                    tags.supplementary_alignments,
+                    tags.mate_cigar.as_ref().and_then(TagValue::as_bytes),
+                    max_insert_size,
+                )? {
                     self.chimeras += 1;
                 }
             }
         } else if mapq >= MAPPING_QUALITY_THRESHOLD {
             // Fragments, or pairs with one end unmapped: chimeras within the read
             self.chimeras_denominator += 1;
-            if has_tag(record, Tag::OTHER_ALIGNMENTS) {
+            if tags.supplementary_alignments {
                 self.chimeras += 1;
             }
         }
@@ -349,11 +442,13 @@ impl AsmCategory {
 
     fn collect_quality_data(
         &mut self,
-        record: &dyn Record,
-        flags: Flags,
-        bases: &[u8],
+        view: &RecordView<'_>,
+        mapq: u8,
+        cigar: &CigarSummary,
         reference: Option<&[u8]>,
     ) -> Result<(), AppError> {
+        let flags = view.flags;
+        let bases = view.bases;
         let is_reverse = flags.is_reverse_complemented();
         let read_length = bases.len();
 
@@ -366,14 +461,14 @@ impl AsmCategory {
             return Ok(());
         }
 
-        let hq = mapping_quality(record)? >= MAPPING_QUALITY_THRESHOLD;
+        let hq = mapq >= MAPPING_QUALITY_THRESHOLD;
         if hq {
             self.pf_hq_aligned_reads += 1;
         }
 
-        let qualities: Vec<u8> = record.quality_scores().iter().collect::<Result<_, _>>()?;
+        let qualities = view.quality_scores;
 
-        let Some(alignment_start) = record.alignment_start().transpose()? else {
+        let Some(alignment_start) = view.record.alignment_start().transpose()? else {
             return Ok(());
         };
 
@@ -382,53 +477,83 @@ impl AsmCategory {
         let mut mismatches = 0u64;
         let mut hq_mismatches = 0u64;
 
-        for op in record.cigar().iter() {
-            let op = op?;
+        for op in view.cigar {
             let len = op.len();
             match op.kind() {
                 Kind::Match | Kind::SequenceMatch | Kind::SequenceMismatch => {
-                    for i in 0..len {
-                        let read_pos = read_index + i;
-                        let ref_pos = ref_index + i;
+                    // Picard stops at the end of the reference (and so at the end of the read)
+                    let mut block_len = len.min(bases.len().saturating_sub(read_index));
+                    if let Some(reference) = reference {
+                        block_len = block_len.min(reference.len().saturating_sub(ref_index));
+                    }
+                    let read_block = &bases[read_index..read_index + block_len];
 
-                        // Picard stops at the end of the reference
-                        let ref_base = match reference {
-                            Some(reference) if ref_pos >= reference.len() => break,
-                            Some(reference) => Some(reference[ref_pos]),
-                            None => None,
-                        };
-                        let Some(&read_base) = bases.get(read_pos) else {
-                            break;
-                        };
-
-                        let mismatch =
-                            ref_base.is_some_and(|ref_base| !bases_equal(read_base, ref_base));
-
-                        self.pf_aligned_bases += 1;
-                        if mismatch {
-                            mismatches += 1;
-                        }
-
-                        if hq {
-                            self.pf_hq_aligned_bases += 1;
-                            if qualities
-                                .get(read_pos)
-                                .is_some_and(|&q| q >= BASE_QUALITY_THRESHOLD)
-                            {
-                                self.pf_hq_aligned_q20_bases += 1;
-                            }
-                            if mismatch {
-                                hq_mismatches += 1;
-                            }
-                        }
-
-                        // Picard computes this cycle from the offset within the
-                        // alignment block (`i`), not from the read position
-                        if mismatch || is_no_call(read_base) {
-                            self.bad_cycle_histogram
-                                .increment(cycle(is_reverse, read_length, i));
+                    self.pf_aligned_bases += block_len as u64;
+                    if hq {
+                        self.pf_hq_aligned_bases += block_len as u64;
+                        if let Some(block_qualities) =
+                            qualities.get(read_index..read_index + block_len)
+                        {
+                            self.pf_hq_aligned_q20_bases += block_qualities
+                                .iter()
+                                .map(|&q| u64::from(q >= BASE_QUALITY_THRESHOLD))
+                                .sum::<u64>();
                         }
                     }
+
+                    match reference {
+                        Some(reference)
+                            // Fast path: identical bases (the reference is upper cased)
+                            // can only have no-calls, and only if both are no-calls.
+                            // Bytes out of the ASCII range never compare equal in htsjdk.
+                            if read_block == &reference[ref_index..ref_index + block_len] =>
+                        {
+                            let special = |b: u8| b >= 127 || is_no_call(b);
+                            if read_block.iter().any(|&b| special(b)) {
+                                for (i, &read_base) in read_block.iter().enumerate() {
+                                    if read_base >= 127 {
+                                        mismatches += 1;
+                                    }
+                                    if special(read_base) {
+                                        self.bad_cycle_histogram
+                                            .increment(cycle(is_reverse, read_length, i));
+                                    }
+                                }
+                            }
+                        }
+                        Some(reference) => {
+                            let ref_block = &reference[ref_index..ref_index + block_len];
+                            for (i, (&read_base, &ref_base)) in
+                                read_block.iter().zip(ref_block).enumerate()
+                            {
+                                let mismatch = !bases_equal(read_base, ref_base);
+                                if mismatch {
+                                    mismatches += 1;
+                                }
+                                // Picard computes this cycle from the offset within the
+                                // alignment block (`i`), not from the read position
+                                if mismatch || is_no_call(read_base) {
+                                    self.bad_cycle_histogram.increment(cycle(
+                                        is_reverse,
+                                        read_length,
+                                        i,
+                                    ));
+                                }
+                            }
+                        }
+                        None => {
+                            for (i, &read_base) in read_block.iter().enumerate() {
+                                if is_no_call(read_base) {
+                                    self.bad_cycle_histogram.increment(cycle(
+                                        is_reverse,
+                                        read_length,
+                                        i,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+
                     read_index += len;
                     ref_index += len;
                 }
@@ -438,7 +563,11 @@ impl AsmCategory {
             }
         }
 
-        self.indels += u64::from(record.cigar().indel_events());
+        if hq {
+            hq_mismatches = mismatches;
+        }
+
+        self.indels += cigar.indel_events;
 
         // As Picard, every aligned PF read is added to the HQ histogram (non HQ ones with 0)
         self.mismatches += mismatches;
@@ -630,8 +759,12 @@ impl AlignmentSummaryStats {
 }
 
 impl Statistic for AlignmentSummaryStats {
-    fn add_record(&mut self, record: &dyn Record) -> Result<(), AppError> {
-        let flags = record.flags()?;
+    fn needs(&self) -> Needs {
+        Needs::ALL
+    }
+
+    fn add_view(&mut self, view: &RecordView<'_>) -> Result<(), AppError> {
+        let flags = view.flags;
 
         // Only primary alignments are considered (as Picard 3.5 does)
         if flags.is_secondary() || flags.is_supplementary() {
@@ -639,10 +772,10 @@ impl Statistic for AlignmentSummaryStats {
         }
 
         let reference = match (&self.reference, flags.is_unmapped() || flags.is_qc_fail()) {
-            (Some(cache), false) => cache.borrow_mut().sequence_for(record)?,
+            (Some(cache), false) => cache.borrow_mut().sequence_for(view.record)?,
             _ => None,
         };
-        let reference = reference.as_deref().map(|sequence| sequence.as_ref());
+        let reference = reference.as_deref().map(Vec::as_slice);
 
         let category = if !flags.is_segmented() {
             &mut self.unpaired
@@ -652,7 +785,7 @@ impl Statistic for AlignmentSummaryStats {
             &mut self.second_of_pair
         };
 
-        category.add_record(record, flags, &self.header, reference, self.max_insert_size)
+        category.add_view(view, &self.header, reference, self.max_insert_size)
     }
 
     fn as_json(&self) -> Result<serde_json::Value, AppError> {

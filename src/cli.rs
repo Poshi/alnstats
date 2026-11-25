@@ -86,6 +86,11 @@ pub struct Args {
     #[arg(short, long, default_value_t)]
     pub aggregation: Aggregation,
 
+    /// Number of threads used to decompress BAM files
+    /// (default: the available cores, up to 4)
+    #[arg(short, long)]
+    pub threads: Option<std::num::NonZeroUsize>,
+
     /// Be verbose
     #[command(flatten)]
     pub verbosity: clap_verbosity_flag::Verbosity,
@@ -114,5 +119,17 @@ impl Args {
         ]
         .into_iter()
         .flatten()
+    }
+}
+
+impl Args {
+    /// Number of BAM decompression threads to use.
+    pub fn decompression_threads(&self) -> std::num::NonZeroUsize {
+        const DEFAULT_MAX_THREADS: usize = 4;
+        self.threads.unwrap_or_else(|| {
+            let cores = std::thread::available_parallelism().map_or(1, usize::from);
+            std::num::NonZeroUsize::new(cores.min(DEFAULT_MAX_THREADS))
+                .unwrap_or(std::num::NonZeroUsize::MIN)
+        })
     }
 }

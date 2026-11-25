@@ -4,40 +4,81 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::ops::AddAssign;
 
-#[derive(Debug, PartialEq, Clone, Default)]
-pub struct Histogram(BTreeMap<u64, u64>);
+/// Values below this limit are counted in a dense vector (fast increments);
+/// larger, rarer values go to a sorted map.
+const DENSE_LIMIT: u64 = 4096;
+
+#[derive(Debug, Clone, Default)]
+pub struct Histogram {
+    /// Counts of the values below `DENSE_LIMIT`, indexed by value.
+    dense: Vec<u64>,
+    /// Counts of the values from `DENSE_LIMIT` on.
+    sparse: BTreeMap<u64, u64>,
+}
 
 impl Histogram {
+    #[inline]
     pub fn increment(&mut self, value: u64) {
         self.increment_by(value, 1);
     }
 
+    #[inline]
     pub fn increment_by(&mut self, value: u64, count: u64) {
-        if count > 0 {
-            *self.0.entry(value).or_default() += count;
+        if count == 0 {
+            return;
+        }
+        if value < DENSE_LIMIT {
+            let index = value as usize;
+            if index >= self.dense.len() {
+                self.dense.resize(index + 1, 0);
+            }
+            self.dense[index] += count;
+        } else {
+            *self.sparse.entry(value).or_default() += count;
         }
     }
 
+    /// The `(value, count)` pairs of the observed values, sorted by value.
+    pub fn bins(&self) -> impl Iterator<Item = (u64, u64)> + Clone + '_ {
+        self.dense
+            .iter()
+            .enumerate()
+            .filter(|(_, count)| **count > 0)
+            .map(|(value, &count)| (value as u64, count))
+            .chain(self.sparse.iter().map(|(&value, &count)| (value, count)))
+    }
+
     pub fn get(&self, value: u64) -> u64 {
-        self.0.get(&value).copied().unwrap_or(0)
+        if value < DENSE_LIMIT {
+            self.dense.get(value as usize).copied().unwrap_or(0)
+        } else {
+            self.sparse.get(&value).copied().unwrap_or(0)
+        }
     }
 
     /// Total number of observations.
     pub fn count(&self) -> u64 {
-        self.0.values().sum()
+        self.bins().map(|(_, count)| count).sum()
     }
 
     /// Sum of all the observed values.
     pub fn sum(&self) -> u64 {
-        self.0.iter().map(|(k, v)| k * v).sum()
+        self.bins().map(|(value, count)| value * count).sum()
     }
 
     pub fn min(&self) -> Option<u64> {
-        self.0.keys().next().copied()
+        self.bins().next().map(|(value, _)| value)
     }
 
     pub fn max(&self) -> Option<u64> {
-        self.0.keys().next_back().copied()
+        match self.sparse.keys().next_back() {
+            Some(&value) => Some(value),
+            None => self
+                .dense
+                .iter()
+                .rposition(|&count| count > 0)
+                .map(|value| value as u64),
+        }
     }
 
     pub fn mean(&self) -> f64 {
@@ -56,23 +97,21 @@ impl Histogram {
         }
         let mean = self.mean();
         let sum_sq: f64 = self
-            .0
-            .iter()
-            .map(|(&k, &v)| v as f64 * (k as f64 - mean).powi(2))
+            .bins()
+            .map(|(k, v)| v as f64 * (k as f64 - mean).powi(2))
             .sum();
         (sum_sq / (count - 1) as f64).sqrt()
     }
 
     /// Median, averaging the two middle values when the count is even.
     pub fn median(&self) -> f64 {
-        median_of(self.0.iter().map(|(&k, &v)| (k as f64, v)))
+        median_of(self.bins().map(|(k, v)| (k as f64, v)))
     }
 
     /// The most frequent value (the smallest one in case of ties).
     pub fn mode(&self) -> Option<u64> {
-        self.0
-            .iter()
-            .fold(None, |best: Option<(u64, u64)>, (&k, &v)| match best {
+        self.bins()
+            .fold(None, |best: Option<(u64, u64)>, (k, v)| match best {
                 Some((_, best_count)) if best_count >= v => best,
                 _ => Some((k, v)),
             })
@@ -83,9 +122,8 @@ impl Histogram {
     pub fn median_absolute_deviation(&self) -> f64 {
         let median = self.median();
         let mut deviations: Vec<(f64, u64)> = self
-            .0
-            .iter()
-            .map(|(&k, &v)| ((k as f64 - median).abs(), v))
+            .bins()
+            .map(|(k, v)| ((k as f64 - median).abs(), v))
             .collect();
         deviations.sort_by(|a, b| a.0.total_cmp(&b.0));
         median_of(deviations.into_iter())
@@ -93,12 +131,22 @@ impl Histogram {
 
     /// The counts of every observed value, sorted by value.
     pub fn iter_counts(&self) -> impl Iterator<Item = u64> + '_ {
-        self.0.values().copied()
+        self.bins().map(|(_, count)| count)
     }
 
     /// Remove all the values above `width`.
     pub fn trim_by_width(&mut self, width: u64) {
-        self.0.retain(|&k, _| k <= width);
+        if width < DENSE_LIMIT {
+            self.dense.truncate(width as usize + 1);
+        }
+        self.sparse.retain(|&k, _| k <= width);
+    }
+}
+
+/// Two histograms are equal when they hold the same observations.
+impl PartialEq for Histogram {
+    fn eq(&self, other: &Self) -> bool {
+        self.bins().eq(other.bins())
     }
 }
 
@@ -132,7 +180,13 @@ fn median_of(bins: impl Iterator<Item = (f64, u64)> + Clone) -> f64 {
 
 impl AddAssign<&Self> for Histogram {
     fn add_assign(&mut self, rhs: &Self) {
-        for (&k, &v) in &rhs.0 {
+        if self.dense.len() < rhs.dense.len() {
+            self.dense.resize(rhs.dense.len(), 0);
+        }
+        for (count, rhs_count) in self.dense.iter_mut().zip(&rhs.dense) {
+            *count += rhs_count;
+        }
+        for (&k, &v) in &rhs.sparse {
             self.increment_by(k, v);
         }
     }
@@ -141,7 +195,7 @@ impl AddAssign<&Self> for Histogram {
 /// Serialized as a list of `[value, count]` pairs, sorted by value.
 impl Serialize for Histogram {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.0.iter().map(|(k, v)| [k, v]))
+        serializer.collect_seq(self.bins().map(|(k, v)| [k, v]))
     }
 }
 
@@ -214,6 +268,42 @@ mod tests {
         a.trim_by_width(10);
         assert_eq!(a.max(), Some(10));
         assert_eq!(a.count(), 4);
+    }
+
+    #[test]
+    fn test_dense_and_sparse_values() {
+        let mut h = hist(&[3, DENSE_LIMIT - 1, DENSE_LIMIT, 1_000_000, 3]);
+        assert_eq!(h.count(), 5);
+        assert_eq!(h.min(), Some(3));
+        assert_eq!(h.max(), Some(1_000_000));
+        assert_eq!(h.get(3), 2);
+        assert_eq!(h.get(DENSE_LIMIT), 1);
+        assert_eq!(
+            h.bins().collect::<Vec<_>>(),
+            vec![
+                (3, 2),
+                (DENSE_LIMIT - 1, 1),
+                (DENSE_LIMIT, 1),
+                (1_000_000, 1)
+            ]
+        );
+        assert_eq!(h.mode(), Some(3));
+
+        h.trim_by_width(DENSE_LIMIT);
+        assert_eq!(h.max(), Some(DENSE_LIMIT));
+        h.trim_by_width(10);
+        assert_eq!(h.max(), Some(3));
+        assert_eq!(h.count(), 2);
+    }
+
+    #[test]
+    fn test_equality_ignores_storage() {
+        let mut a = hist(&[1, 2]);
+        let b = hist(&[1, 2]);
+        // Grow the dense storage of `a` without adding observations
+        a += &hist(&[100]);
+        a.trim_by_width(50);
+        assert_eq!(a, b);
     }
 
     #[test]

@@ -11,6 +11,7 @@ use serde::Serialize;
 use crate::constants::{DEFAULT_DUP_TAG, SEQ_DUP_VALUE, StatisticKind};
 use crate::error::AppError;
 use crate::math::estimate_library_size;
+use crate::record_view::RecordView;
 use crate::statistic::Statistic;
 
 #[derive(Debug, Clone)]
@@ -131,8 +132,9 @@ impl DuplicateStats {
 }
 
 impl Statistic for DuplicateStats {
-    fn add_record(&mut self, rhs: &dyn Record) -> Result<(), AppError> {
-        let flags = rhs.flags()?;
+    fn add_view(&mut self, view: &RecordView<'_>) -> Result<(), AppError> {
+        let rhs = view.record;
+        let flags = view.flags;
 
         if DuplicateStats::is_unmapped_read(&flags) {
             self.unmapped_reads += 1;

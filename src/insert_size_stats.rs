@@ -3,10 +3,12 @@
 use crate::constants::StatisticKind;
 use crate::error::AppError;
 use crate::histogram::Histogram;
+use crate::record_view::{Needs, RecordView, TagValue};
 use crate::statistic::Statistic;
 use noodles::sam::alignment::Record;
-use noodles::sam::alignment::record::Cigar;
-use noodles::sam::alignment::record::data::field::{Tag, Value};
+use noodles::sam::alignment::record::cigar::Op;
+use noodles::sam::alignment::record::cigar::op::Kind;
+use noodles::sam::alignment::record::data::field::Tag;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::io;
@@ -28,23 +30,66 @@ fn missing(field: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("missing {field}"))
 }
 
+/// Number of reference bases covered by a CIGAR.
+pub(crate) fn reference_span(cigar: &[Op]) -> i64 {
+    cigar
+        .iter()
+        .filter(|op| {
+            matches!(
+                op.kind(),
+                Kind::Match
+                    | Kind::Deletion
+                    | Kind::Skip
+                    | Kind::SequenceMatch
+                    | Kind::SequenceMismatch
+            )
+        })
+        .map(|op| op.len() as i64)
+        .sum()
+}
+
 /// Reference span of the mate alignment, from the mate CIGAR (`MC` tag), if present.
-fn mate_reference_span(record: &dyn Record) -> io::Result<Option<i64>> {
-    let data = record.data();
-    let Some(value) = data.get(&Tag::MATE_CIGAR).transpose()? else {
-        return Ok(None);
-    };
-    let Value::String(cigar) = value else {
-        return Ok(None);
-    };
-    let span = noodles::sam::record::Cigar::new(cigar).alignment_span()?;
-    Ok(Some(span as i64))
+/// Reference span of a CIGAR in text form (as found in the `MC` tag).
+fn mate_cigar_span(mate_cigar: &[u8]) -> io::Result<i64> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid mate CIGAR");
+
+    let mut span = 0i64;
+    let mut len: Option<i64> = None;
+    for &b in mate_cigar {
+        match b {
+            b'0'..=b'9' => {
+                let digit = i64::from(b - b'0');
+                len = Some(
+                    len.unwrap_or(0)
+                        .checked_mul(10)
+                        .and_then(|n| n.checked_add(digit))
+                        .ok_or_else(invalid)?,
+                );
+            }
+            b'M' | b'D' | b'N' | b'=' | b'X' => span += len.take().ok_or_else(invalid)?,
+            b'I' | b'S' | b'H' | b'P' => {
+                len.take().ok_or_else(invalid)?;
+            }
+            _ => return Err(invalid()),
+        }
+    }
+
+    if len.is_some() {
+        return Err(invalid());
+    }
+    Ok(span)
 }
 
 /// Port of htsjdk `SamPairUtil.getPairOrientation` (htsjdk 5.0.0, used by Picard 3.5).
 ///
 /// The record must be paired and both it and its mate must be mapped.
-pub(crate) fn pair_orientation(record: &dyn Record) -> io::Result<PairOrientation> {
+///
+/// `cigar` is the record CIGAR and `mate_cigar` the value of its `MC` tag, if any.
+pub(crate) fn pair_orientation(
+    record: &dyn Record,
+    cigar: &[Op],
+    mate_cigar: Option<&[u8]>,
+) -> io::Result<PairOrientation> {
     let flags = record.flags()?;
     let is_reverse = flags.is_reverse_complemented();
 
@@ -66,14 +111,16 @@ pub(crate) fn pair_orientation(record: &dyn Record) -> io::Result<PairOrientatio
 
     let negative_strand_five_prime = if is_reverse {
         // Read's 5' position, derived from its CIGAR
-        record
-            .alignment_end()
-            .ok_or_else(|| missing("alignment end"))??
-            .get() as i64
+        let start = record
+            .alignment_start()
+            .ok_or_else(|| missing("alignment start"))??
+            .get() as i64;
+        let span = reference_span(cigar);
+        if span == 0 { start } else { start + span - 1 }
     } else {
         // Mate's 5' position: from the mate CIGAR (MC tag) when available,
         // otherwise derived from TLEN (htsjdk's CoordMath.getEnd)
-        match mate_reference_span(record)? {
+        match mate_cigar.map(mate_cigar_span).transpose()? {
             Some(span) => {
                 record
                     .mate_alignment_start()
@@ -218,6 +265,12 @@ fn widths_around_median(histogram: &Histogram) -> [u64; 11] {
             }
         }
 
+        // Once the widest window is known nothing can change anymore (Picard keeps
+        // looping up to the maximum insert size, which can be very large)
+        if widths[widths.len() - 1] != 0 {
+            break;
+        }
+
         low -= 1.0;
         high += 1.0;
     }
@@ -298,8 +351,16 @@ impl InsertSizeStats {
 }
 
 impl Statistic for InsertSizeStats {
-    fn add_record(&mut self, record: &dyn Record) -> Result<(), AppError> {
-        let flags = record.flags()?;
+    fn needs(&self) -> Needs {
+        Needs {
+            cigar: true,
+            ..Default::default()
+        }
+    }
+
+    fn add_view(&mut self, view: &RecordView<'_>) -> Result<(), AppError> {
+        let record = view.record;
+        let flags = view.flags;
 
         // Same filters as Picard: only the second read of each mapped pair is counted
         if !flags.is_segmented()
@@ -327,7 +388,9 @@ impl Statistic for InsertSizeStats {
             return Ok(());
         }
 
-        let orientation = pair_orientation(record)?;
+        let [mate_cigar] = view.tags([Tag::MATE_CIGAR]);
+        let mate_cigar = mate_cigar.as_ref().and_then(TagValue::as_bytes);
+        let orientation = pair_orientation(record, view.cigar, mate_cigar)?;
         self.histograms
             .entry(orientation)
             .or_default()
@@ -389,19 +452,31 @@ mod tests {
     fn test_pair_orientation() {
         // Forward read at 100, mate reverse ending at 399: FR
         let fr = pair_record(R2 | Flags::MATE_REVERSE_COMPLEMENTED, 100, 300, 300);
-        assert_eq!(pair_orientation(&fr).unwrap(), PairOrientation::FR);
+        assert_eq!(
+            pair_orientation(&fr, fr.cigar().as_ref(), None).unwrap(),
+            PairOrientation::FR
+        );
 
         // Reverse read at 300-399, mate forward at 100: FR
         let fr_rev = pair_record(R2 | Flags::REVERSE_COMPLEMENTED, 300, 100, -300);
-        assert_eq!(pair_orientation(&fr_rev).unwrap(), PairOrientation::FR);
+        assert_eq!(
+            pair_orientation(&fr_rev, fr_rev.cigar().as_ref(), None).unwrap(),
+            PairOrientation::FR
+        );
 
         // Forward read at 300, mate reverse at 100-199: RF
         let rf = pair_record(R2 | Flags::MATE_REVERSE_COMPLEMENTED, 300, 100, -200);
-        assert_eq!(pair_orientation(&rf).unwrap(), PairOrientation::RF);
+        assert_eq!(
+            pair_orientation(&rf, rf.cigar().as_ref(), None).unwrap(),
+            PairOrientation::RF
+        );
 
         // Both 5' ends at the same position: FR (real case: 145M with TLEN -1)
         let same_5p = pair_record(R2 | Flags::REVERSE_COMPLEMENTED, 93470443, 93470542, -1);
-        assert_eq!(pair_orientation(&same_5p).unwrap(), PairOrientation::FR);
+        assert_eq!(
+            pair_orientation(&same_5p, same_5p.cigar().as_ref(), None).unwrap(),
+            PairOrientation::FR
+        );
 
         // Forward read with negative TLEN: RF
         let rf_tlen = pair_record(
@@ -410,11 +485,17 @@ mod tests {
             178953534,
             -1,
         );
-        assert_eq!(pair_orientation(&rf_tlen).unwrap(), PairOrientation::RF);
+        assert_eq!(
+            pair_orientation(&rf_tlen, rf_tlen.cigar().as_ref(), None).unwrap(),
+            PairOrientation::RF
+        );
 
         // Same strand: TANDEM
         let tandem = pair_record(R2, 100, 300, 300);
-        assert_eq!(pair_orientation(&tandem).unwrap(), PairOrientation::Tandem);
+        assert_eq!(
+            pair_orientation(&tandem, tandem.cigar().as_ref(), None).unwrap(),
+            PairOrientation::Tandem
+        );
     }
 
     #[test]
@@ -422,14 +503,32 @@ mod tests {
         // Forward read at 100, mate reverse at 300. A (bogus) negative TLEN would
         // make the TLEN fallback return RF, but the MC tag gives the mate's 5' end
         let mut record = pair_record(R2 | Flags::MATE_REVERSE_COMPLEMENTED, 100, 300, -50);
-        assert_eq!(pair_orientation(&record).unwrap(), PairOrientation::RF);
+        assert_eq!(
+            pair_orientation(&record, record.cigar().as_ref(), None).unwrap(),
+            PairOrientation::RF
+        );
 
+        assert_eq!(
+            pair_orientation(&record, record.cigar().as_ref(), Some(b"50M")).unwrap(),
+            PairOrientation::FR
+        );
+
+        // The MC tag is read from the record by the statistic
+        let mut stats = InsertSizeStats::default();
+        stats.add_record(&record).unwrap();
+        assert!(stats.histograms.contains_key(&PairOrientation::RF));
         record.data_mut().insert(
             Tag::MATE_CIGAR,
             noodles::sam::alignment::record_buf::data::field::Value::from("50M"),
         );
-        assert_eq!(pair_orientation(&record).unwrap(), PairOrientation::FR);
-        assert_eq!(mate_reference_span(&record).unwrap(), Some(50));
+        stats.add_record(&record).unwrap();
+        assert!(stats.histograms.contains_key(&PairOrientation::FR));
+        assert_eq!(mate_cigar_span(b"50M").unwrap(), 50);
+        assert_eq!(mate_cigar_span(b"5S10M2I3M4D1N2=1X6H").unwrap(), 21);
+        assert_eq!(mate_cigar_span(b"").unwrap(), 0);
+        assert!(mate_cigar_span(b"10").is_err());
+        assert!(mate_cigar_span(b"M").is_err());
+        assert!(mate_cigar_span(b"10Q").is_err());
     }
 
     #[test]
