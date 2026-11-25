@@ -115,7 +115,7 @@ Equivalent to Picard's `CollectAlignmentSummaryMetrics`. For each aggregation ke
 
 As in Picard (3.5), secondary and supplementary alignments are ignored. A read is considered high quality (`HQ`) when its mapping quality is at least 20.
 
-Unlike Picard, which needs a reference for any alignment metric, only `PF_HQ_MEDIAN_MISMATCHES`, `PF_MISMATCH_RATE` and `PF_HQ_ERROR_RATE` require the `--fasta` reference; without it they are `null`. The reference is loaded one sequence at a time, so a coordinate sorted input is recommended.
+Only `PF_HQ_MEDIAN_MISMATCHES`, `PF_MISMATCH_RATE` and `PF_HQ_ERROR_RATE` require the `--fasta` reference; without it they are `null` (Picard reports them as 0). The reference is loaded one sequence at a time, so a coordinate sorted input is recommended.
 
 | Field | Description |
 | :--- | :--- |
@@ -126,18 +126,18 @@ Unlike Picard, which needs a reference for any alignment metric, only `PF_HQ_MED
 | `PF_ALIGNED_BASES` | Aligned bases (`M`, `=`, `X`) of the PF aligned reads. |
 | `PF_HQ_ALIGNED_READS`, `PF_HQ_ALIGNED_BASES` | Same as above, for high quality reads. |
 | `PF_HQ_ALIGNED_Q20_BASES` | High quality aligned bases with a base quality of at least 20. |
-| `PF_HQ_MEDIAN_MISMATCHES` | Median number of mismatches in high quality reads (needs `--fasta`). |
+| `PF_HQ_MEDIAN_MISMATCHES` | Median number of mismatches in high quality reads; as in Picard, the other aligned reads are included with 0 mismatches (needs `--fasta`). |
 | `PF_MISMATCH_RATE` | Mismatching aligned bases / `PF_ALIGNED_BASES` (needs `--fasta`). |
 | `PF_HQ_ERROR_RATE` | Mismatching HQ aligned bases / `PF_HQ_ALIGNED_BASES` (needs `--fasta`). |
 | `PF_INDEL_RATE` | Insertion and deletion events / `PF_ALIGNED_BASES`. |
-| `MEAN_READ_LENGTH`, `SD_READ_LENGTH`, `MEDIAN_READ_LENGTH`, `MAD_READ_LENGTH`, `MIN_READ_LENGTH`, `MAX_READ_LENGTH` | Read length distribution (stored bases, hard clips excluded). |
+| `MEAN_READ_LENGTH`, `SD_READ_LENGTH`, `MEDIAN_READ_LENGTH`, `MAD_READ_LENGTH`, `MIN_READ_LENGTH`, `MAX_READ_LENGTH` | Read length distribution of the PF reads (stored bases, hard clips excluded). |
 | `MEAN_ALIGNED_READ_LENGTH` | Mean aligned length (`M`, `I`, `=`, `X`) over all PF reads, unaligned reads counting as zero. |
 | `READS_ALIGNED_IN_PAIRS`, `PCT_READS_ALIGNED_IN_PAIRS` | Aligned reads whose mate is also aligned. |
 | `PF_READS_IMPROPER_PAIRS`, `PCT_PF_READS_IMPROPER_PAIRS` | Aligned paired reads not flagged as properly paired. |
-| `BAD_CYCLES` | Cycles where at least 80% of the reads have a no-call. |
+| `BAD_CYCLES` | Cycles where at least 80% of the reads have a no-call (or, for aligned reads, a mismatch). For `PAIR`, the sum of both ends. |
 | `STRAND_BALANCE` | Fraction of aligned reads on the forward strand. |
 | `PCT_CHIMERAS` | Fraction of HQ pairs mapped to different chromosomes, with an insert size above `--max-insert-size`, with an orientation other than `FR`, or with a supplementary alignment (`SA` tag). |
-| `PCT_ADAPTER` | Fraction of PF unmapped reads starting with a known Illumina adapter sequence. |
+| `PCT_ADAPTER` | Fraction of PF reads, unmapped or mapped with MAPQ 0, starting with a known Illumina adapter sequence. |
 | `PCT_SOFTCLIP`, `PCT_HARDCLIP` | Soft/hard clipped bases of PF aligned reads / total bases of the PF reads (this is what Picard computes, despite its documentation mentioning `PF_ALIGNED_BASES`). |
 | `AVG_POS_3PRIME_SOFTCLIP_LENGTH` | Average length of the 3' soft clip, among reads with one. |
 

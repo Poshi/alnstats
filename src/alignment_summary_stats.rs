@@ -1,10 +1,14 @@
 //! Alignment summary statistics, equivalent to Picard `CollectAlignmentSummaryMetrics`.
 //!
+//! Ported from Picard 3.5.0 `AlignmentSummaryMetricsCollector` (and htsjdk 5.0.0).
+//!
 //! Differences with Picard:
-//! - Picard only computes the alignment related metrics when a reference is given.
-//!   Here everything that does not need the reference bases is always computed, and
-//!   only the mismatch based fields are `null` when no FASTA file is provided.
-//! - Bisulfite sequencing mode is not supported.
+//! - Without a reference Picard reports the mismatch based fields as 0; here they
+//!   are `null`, so they can not be mistaken for a perfect alignment.
+//! - Picard aborts when an input has reads but none of them passes the vendor
+//!   quality filter; here the metrics are just reported as 0.
+//! - Bisulfite sequencing mode, `COLLECT_ALIGNMENT_INFORMATION=false` and custom
+//!   adapters or expected orientations are not supported.
 
 use std::cell::RefCell;
 use std::ops::AddAssign;
@@ -82,21 +86,87 @@ static ADAPTER_KMERS: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
     kmers
 });
 
-/// Whether the beginning of the read matches an adapter k-mer.
-fn is_adapter_sequence(read: &[u8]) -> bool {
+/// IUPAC bit mask of a base, as htsjdk `SequenceUtil` defines it (0 for anything else).
+fn base_mask(base: u8) -> u8 {
+    const A: u8 = 1;
+    const C: u8 = 2;
+    const G: u8 = 4;
+    const T: u8 = 8;
+    match base.to_ascii_uppercase() {
+        b'A' => A,
+        b'C' => C,
+        b'G' => G,
+        b'T' => T,
+        b'M' => A | C,
+        b'R' => A | G,
+        b'W' => A | T,
+        b'S' => C | G,
+        b'Y' => C | T,
+        b'K' => G | T,
+        b'V' => A | C | G,
+        b'H' => A | C | T,
+        b'D' => A | G | T,
+        b'B' => C | G | T,
+        b'N' | b'.' => A | C | G | T,
+        _ => 0,
+    }
+}
+
+/// Port of htsjdk `SequenceUtil.basesEqual`: case insensitive, IUPAC aware.
+fn bases_equal(lhs: u8, rhs: u8) -> bool {
+    lhs < 127 && rhs < 127 && base_mask(lhs) == base_mask(rhs)
+}
+
+/// Port of htsjdk `SequenceUtil.complement`.
+fn complement(base: u8) -> u8 {
+    match base {
+        b'A' => b'T',
+        b'C' => b'G',
+        b'G' => b'C',
+        b'T' => b'A',
+        b'a' => b't',
+        b'c' => b'g',
+        b'g' => b'c',
+        b't' => b'a',
+        other => other,
+    }
+}
+
+/// Port of Picard `AdapterUtility.isAdapterSequence`: whether the first
+/// `ADAPTER_MATCH_LENGTH` bases of the read (or of its reverse complement)
+/// match an adapter k-mer.
+fn is_adapter_sequence(read: &[u8], reverse_complement_read: bool) -> bool {
     if read.len() < ADAPTER_MATCH_LENGTH {
         return false;
     }
-    let prefix = &read[..ADAPTER_MATCH_LENGTH];
 
     ADAPTER_KMERS.iter().any(|kmer| {
-        prefix
-            .iter()
-            .zip(kmer)
-            .filter(|(r, a)| !r.eq_ignore_ascii_case(a))
-            .count()
-            <= MAX_ADAPTER_ERRORS
+        let mut errors = 0;
+        for (i, &adapter_base) in kmer.iter().enumerate() {
+            let base = if reverse_complement_read {
+                complement(read[read.len() - i - 1])
+            } else {
+                read[i]
+            };
+            if !bases_equal(base, adapter_base) {
+                errors += 1;
+                if errors > MAX_ADAPTER_ERRORS {
+                    break;
+                }
+            }
+        }
+        errors <= MAX_ADAPTER_ERRORS
     })
+}
+
+/// Port of Picard `AdapterUtility.isAdapter`: only unmapped reads, or reads
+/// mapped with a mapping quality of 0, are checked.
+fn is_adapter(flags: Flags, mapq: u8, bases: &[u8]) -> bool {
+    if !flags.is_unmapped() && mapq != 0 {
+        return false;
+    }
+    let reverse_complement_read = !flags.is_unmapped() && flags.is_reverse_complemented();
+    is_adapter_sequence(bases, reverse_complement_read)
 }
 
 /// 1-based sequencing cycle of a read position (Picard `CoordMath.getCycle`).
@@ -173,16 +243,14 @@ struct AsmCategory {
     chimeras: u64,
     chimeras_denominator: u64,
     adapter_reads: u64,
-    /// Stored bases of all the PF reads (denominator of the clipping fractions).
-    pf_bases: u64,
-    /// Aligned query bases (`M`, `I`, `=`, `X`) of the PF aligned reads.
+    /// Unclipped read bases (`M`, `I`, `=`, `X`) of the PF reads.
     pf_aligned_query_bases: u64,
     soft_clipped_bases: u64,
     hard_clipped_bases: u64,
     reads_with_3prime_softclip: u64,
     bases_3prime_softclip: u64,
-    /// Number of no-calls per (1-based) cycle.
-    no_calls_by_cycle: Histogram,
+    /// Number of no-calls (and, for aligned reads, mismatches) per cycle.
+    bad_cycle_histogram: Histogram,
 }
 
 impl AsmCategory {
@@ -211,23 +279,38 @@ impl AsmCategory {
         max_insert_size: u64,
     ) -> Result<(), AppError> {
         self.total_reads += 1;
-        self.read_length_histogram.increment(bases.len() as u64);
 
         if flags.is_qc_fail() {
             return Ok(());
         }
 
         self.pf_reads += 1;
-        self.pf_bases += bases.len() as u64;
         if int_tag(record, Tag::new(b'X', b'N')) == Some(1) {
             self.pf_noise_reads += 1;
         }
 
+        // Read lengths (and thus the clipping denominators) are only for PF reads
+        self.read_length_histogram.increment(bases.len() as u64);
+
+        let mapq = mapping_quality(record)?;
+        let cigar = record.cigar();
+        self.pf_aligned_query_bases += u64::from(cigar.query_alignment_length());
+
+        if is_adapter(flags, mapq, bases) {
+            self.adapter_reads += 1;
+        }
+
+        self.hard_clipped_bases += u64::from(cigar.total_of(Kind::HardClip));
+
         if flags.is_unmapped() {
-            if is_adapter_sequence(bases) {
-                self.adapter_reads += 1;
-            }
             return Ok(());
+        }
+
+        self.soft_clipped_bases += u64::from(cigar.total_of(Kind::SoftClip));
+        let three_prime = cigar.three_prime_soft_clip(flags.is_reverse_complemented());
+        if three_prime > 0 {
+            self.reads_with_3prime_softclip += 1;
+            self.bases_3prime_softclip += u64::from(three_prime);
         }
 
         self.pf_reads_aligned += 1;
@@ -238,7 +321,6 @@ impl AsmCategory {
             self.positive_strand_reads += 1;
         }
 
-        let mapq = mapping_quality(record)?;
         if flags.is_segmented() && !flags.is_mate_unmapped() {
             self.reads_aligned_in_pairs += 1;
 
@@ -262,16 +344,6 @@ impl AsmCategory {
             }
         }
 
-        let cigar = record.cigar();
-        self.pf_aligned_query_bases += u64::from(cigar.query_alignment_length());
-        self.soft_clipped_bases += u64::from(cigar.total_of(Kind::SoftClip));
-        self.hard_clipped_bases += u64::from(cigar.total_of(Kind::HardClip));
-        let three_prime = cigar.three_prime_soft_clip(flags.is_reverse_complemented());
-        if three_prime > 0 {
-            self.reads_with_3prime_softclip += 1;
-            self.bases_3prime_softclip += u64::from(three_prime);
-        }
-
         Ok(())
     }
 
@@ -288,7 +360,7 @@ impl AsmCategory {
         // Not aligned PF reads: just look for no-calls
         if flags.is_unmapped() || flags.is_qc_fail() {
             for (i, _) in bases.iter().enumerate().filter(|(_, b)| is_no_call(**b)) {
-                self.no_calls_by_cycle
+                self.bad_cycle_histogram
                     .increment(cycle(is_reverse, read_length, i));
             }
             return Ok(());
@@ -329,8 +401,8 @@ impl AsmCategory {
                             break;
                         };
 
-                        let mismatch = ref_base
-                            .is_some_and(|ref_base| !read_base.eq_ignore_ascii_case(&ref_base));
+                        let mismatch =
+                            ref_base.is_some_and(|ref_base| !bases_equal(read_base, ref_base));
 
                         self.pf_aligned_bases += 1;
                         if mismatch {
@@ -350,12 +422,11 @@ impl AsmCategory {
                             }
                         }
 
-                        if is_no_call(read_base) {
-                            self.no_calls_by_cycle.increment(cycle(
-                                is_reverse,
-                                read_length,
-                                read_pos,
-                            ));
+                        // Picard computes this cycle from the offset within the
+                        // alignment block (`i`), not from the read position
+                        if mismatch || is_no_call(read_base) {
+                            self.bad_cycle_histogram
+                                .increment(cycle(is_reverse, read_length, i));
                         }
                     }
                     read_index += len;
@@ -369,19 +440,19 @@ impl AsmCategory {
 
         self.indels += u64::from(record.cigar().indel_events());
 
-        if reference.is_some() {
-            self.mismatches += mismatches;
-            if hq {
-                self.hq_mismatches += hq_mismatches;
-                self.hq_mismatch_histogram.increment(hq_mismatches);
-            }
-        }
+        // As Picard, every aligned PF read is added to the HQ histogram (non HQ ones with 0)
+        self.mismatches += mismatches;
+        self.hq_mismatches += hq_mismatches;
+        self.hq_mismatch_histogram.increment(hq_mismatches);
 
         Ok(())
     }
 
     fn bad_cycles(&self) -> u64 {
-        self.no_calls_by_cycle
+        if self.pf_reads == 0 {
+            return 0;
+        }
+        self.bad_cycle_histogram
             .iter_counts()
             .filter(|&count| ratio(count, self.total_reads) >= BAD_CYCLE_FRACTION)
             .count() as u64
@@ -389,6 +460,7 @@ impl AsmCategory {
 
     fn to_json(&self, category: &'static str, with_reference: bool) -> AlignmentSummaryJson {
         let reads = &self.read_length_histogram;
+        let pf_bases = reads.sum();
         let reference_metric = |value: f64| with_reference.then_some(value);
 
         AlignmentSummaryJson {
@@ -424,8 +496,8 @@ impl AsmCategory {
             pct_chimeras: ratio(self.chimeras, self.chimeras_denominator),
             pct_adapter: ratio(self.adapter_reads, self.pf_reads),
             // Picard divides by all the PF bases, not by PF_ALIGNED_BASES as its documentation says
-            pct_softclip: ratio(self.soft_clipped_bases, self.pf_bases),
-            pct_hardclip: ratio(self.hard_clipped_bases, self.pf_bases),
+            pct_softclip: ratio(self.soft_clipped_bases, pf_bases),
+            pct_hardclip: ratio(self.hard_clipped_bases, pf_bases),
             avg_pos_3prime_softclip_length: ratio(
                 self.bases_3prime_softclip,
                 self.reads_with_3prime_softclip,
@@ -455,13 +527,12 @@ impl AddAssign<&Self> for AsmCategory {
         self.chimeras += rhs.chimeras;
         self.chimeras_denominator += rhs.chimeras_denominator;
         self.adapter_reads += rhs.adapter_reads;
-        self.pf_bases += rhs.pf_bases;
         self.pf_aligned_query_bases += rhs.pf_aligned_query_bases;
         self.soft_clipped_bases += rhs.soft_clipped_bases;
         self.hard_clipped_bases += rhs.hard_clipped_bases;
         self.reads_with_3prime_softclip += rhs.reads_with_3prime_softclip;
         self.bases_3prime_softclip += rhs.bases_3prime_softclip;
-        self.no_calls_by_cycle += &rhs.no_calls_by_cycle;
+        self.bad_cycle_histogram += &rhs.bad_cycle_histogram;
     }
 }
 
@@ -530,9 +601,14 @@ impl AlignmentSummaryStats {
     fn rows(&self) -> Vec<AlignmentSummaryJson> {
         let mut rows = Vec::new();
 
-        if self.first_of_pair.total_reads > 0 || self.second_of_pair.total_reads > 0 {
+        // Same rules as Picard's addMetricsToFile
+        if self.first_of_pair.total_reads > 0 {
             let mut pair = self.first_of_pair.clone();
             pair += &self.second_of_pair;
+            let mut pair_row = pair.to_json("PAIR", self.with_reference);
+            // Picard overrides the pair bad cycles with the sum of both ends
+            pair_row.bad_cycles =
+                self.first_of_pair.bad_cycles() + self.second_of_pair.bad_cycles();
 
             rows.push(
                 self.first_of_pair
@@ -542,10 +618,10 @@ impl AlignmentSummaryStats {
                 self.second_of_pair
                     .to_json("SECOND_OF_PAIR", self.with_reference),
             );
-            rows.push(pair.to_json("PAIR", self.with_reference));
+            rows.push(pair_row);
         }
 
-        if self.unpaired.total_reads > 0 {
+        if self.unpaired.total_reads > 0 || self.first_of_pair.total_reads == 0 {
             rows.push(self.unpaired.to_json("UNPAIRED", self.with_reference));
         }
 
@@ -710,18 +786,57 @@ mod tests {
 
     #[test]
     fn test_is_adapter_sequence() {
-        assert!(is_adapter_sequence(b"AGATCGGAAGAGCACACGTCTGAACT"));
+        assert!(is_adapter_sequence(b"AGATCGGAAGAGCACACGTCTGAACT", false));
         // One mismatch allowed
-        assert!(is_adapter_sequence(b"AGATCGGAAGAGCACTCGTCTGAACT"));
+        assert!(is_adapter_sequence(b"AGATCGGAAGAGCACTCGTCTGAACT", false));
         // Two mismatches are not
-        assert!(!is_adapter_sequence(b"TTATCGGAAGAGCACACGTCTGAACT"));
+        assert!(!is_adapter_sequence(b"TTATCGGAAGAGCACACGTCTGAACT", false));
         // Reverse complement of the adapter
-        assert!(is_adapter_sequence(&reverse_complement(
-            b"AGATCGGAAGAGCACACGTC"
-        )));
+        assert!(is_adapter_sequence(
+            &reverse_complement(b"AGATCGGAAGAGCACACGTC"),
+            false
+        ));
         // Too short
-        assert!(!is_adapter_sequence(b"AGATCGGAAGAGC"));
-        assert!(!is_adapter_sequence(b"ACGTACGTACGTACGTACGT"));
+        assert!(!is_adapter_sequence(b"AGATCGGAAGAGC", false));
+        assert!(!is_adapter_sequence(b"ACGTACGTACGTACGTACGT", false));
+        // Matching the reverse complement of the end of the read
+        let read = reverse_complement(b"AGATCGGAAGAGCACACGTCTGAACT");
+        assert!(is_adapter_sequence(
+            &[b"TTTTTTTTTT".as_slice(), &read].concat(),
+            true
+        ));
+    }
+
+    #[test]
+    fn test_bases_equal() {
+        assert!(bases_equal(b'A', b'a'));
+        assert!(!bases_equal(b'A', b'C'));
+        assert!(bases_equal(b'N', b'.'));
+        assert!(!bases_equal(b'N', b'A'));
+        assert!(bases_equal(b'R', b'r'));
+        assert!(!bases_equal(b'R', b'A'));
+    }
+
+    #[test]
+    fn test_is_adapter_only_unmapped_or_mapq0() {
+        let adapter = b"AGATCGGAAGAGCACACGTCTGAACT";
+        assert!(is_adapter(Flags::UNMAPPED, 60, adapter));
+        assert!(is_adapter(Flags::empty(), 0, adapter));
+        assert!(!is_adapter(Flags::empty(), 1, adapter));
+        // Mapped on the reverse strand: the reverse complement is checked
+        let rc = reverse_complement(adapter);
+        assert!(is_adapter(Flags::REVERSE_COMPLEMENTED, 0, &rc));
+        assert!(!is_adapter(
+            Flags::REVERSE_COMPLEMENTED,
+            0,
+            b"ACGTTGCAACGTTGCAACGTTGCAAC"
+        ));
+        // Unmapped reads are checked as stored, whatever their strand flag
+        assert!(is_adapter(
+            Flags::UNMAPPED | Flags::REVERSE_COMPLEMENTED,
+            0,
+            adapter
+        ));
     }
 
     #[test]
@@ -825,7 +940,8 @@ mod tests {
         assert_eq!(unpaired.pf_hq_aligned_q20_bases, 7);
         assert_eq!(unpaired.pf_mismatch_rate, Some(2.0 / 16.0));
         assert_eq!(unpaired.pf_hq_error_rate, Some(2.0 / 8.0));
-        assert_eq!(unpaired.pf_hq_median_mismatches, Some(2.0));
+        // As Picard, the non HQ read enters the HQ histogram with 0 mismatches
+        assert_eq!(unpaired.pf_hq_median_mismatches, Some(1.0));
     }
 
     #[test]
@@ -1085,6 +1201,113 @@ mod tests {
         assert_eq!(r.mean_aligned_read_length, 10.0);
         assert_eq!(r.pct_softclip, 5.0 / 15.0);
         assert_eq!(r.avg_pos_3prime_softclip_length, 5.0);
+    }
+
+    #[test]
+    fn test_bad_cycles_follow_picard() {
+        // REF = ACGTACGT...; a read at position 1 with "4S4M": the alignment block
+        // starts at read position 4, but Picard uses the offset within the block
+        let mut stats = AlignmentSummaryStats::new(&ctx(true), 100_000);
+        for _ in 0..5 {
+            // Block bases ACGA vs reference ACGT: mismatch at block offset 3 (cycle 4),
+            // read position 7 (cycle 8)
+            stats
+                .add_record(
+                    &Rec {
+                        seq: b"TTTTACGA",
+                        cigar: "4S4M",
+                        ..Default::default()
+                    }
+                    .build(),
+                )
+                .unwrap();
+        }
+        let hist = &stats.unpaired.bad_cycle_histogram;
+        assert_eq!(hist.get(4), 5);
+        assert_eq!(hist.get(8), 0);
+        assert_eq!(row(&stats.rows(), "UNPAIRED").bad_cycles, 1);
+    }
+
+    #[test]
+    fn test_pair_bad_cycles_are_the_sum_of_both_ends() {
+        let mut stats = AlignmentSummaryStats::new(&ctx(false), 100_000);
+        let r1 = Flags::SEGMENTED | Flags::FIRST_SEGMENT | Flags::UNMAPPED;
+        let r2 = Flags::SEGMENTED | Flags::LAST_SEGMENT | Flags::UNMAPPED;
+        // First end: no-call on cycle 1; second end: no-call on cycle 2
+        stats
+            .add_record(
+                &Rec {
+                    flags: r1,
+                    seq: b"NCGTACGT",
+                    ..Default::default()
+                }
+                .build(),
+            )
+            .unwrap();
+        stats
+            .add_record(
+                &Rec {
+                    flags: r2,
+                    seq: b"ANGTACGT",
+                    ..Default::default()
+                }
+                .build(),
+            )
+            .unwrap();
+
+        let rows = stats.rows();
+        assert_eq!(row(&rows, "FIRST_OF_PAIR").bad_cycles, 1);
+        assert_eq!(row(&rows, "SECOND_OF_PAIR").bad_cycles, 1);
+        // Merged, each cycle only reaches 50% of the reads, but Picard sums both ends
+        assert_eq!(row(&rows, "PAIR").bad_cycles, 2);
+    }
+
+    #[test]
+    fn test_rows_follow_picard() {
+        // No reads at all: a single, empty, UNPAIRED row
+        let stats = AlignmentSummaryStats::new(&ctx(false), 100_000);
+        let rows = stats.rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].category, "UNPAIRED");
+        assert_eq!(rows[0].total_reads, 0);
+
+        // Only second of pair reads: Picard reports just an empty UNPAIRED row
+        let mut stats = AlignmentSummaryStats::new(&ctx(false), 100_000);
+        let r2 = Flags::SEGMENTED | Flags::LAST_SEGMENT | Flags::UNMAPPED;
+        stats
+            .add_record(
+                &Rec {
+                    flags: r2,
+                    ..Default::default()
+                }
+                .build(),
+            )
+            .unwrap();
+        let rows = stats.rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].category, "UNPAIRED");
+    }
+
+    #[test]
+    fn test_read_lengths_only_for_pf_reads() {
+        let mut stats = AlignmentSummaryStats::new(&ctx(false), 100_000);
+        stats.add_record(&Rec::default().build()).unwrap();
+        stats
+            .add_record(
+                &Rec {
+                    flags: Flags::QC_FAIL,
+                    seq: b"ACGTACGTACGTACGT",
+                    cigar: "16M",
+                    ..Default::default()
+                }
+                .build(),
+            )
+            .unwrap();
+        let rows = stats.rows();
+        let r = row(&rows, "UNPAIRED");
+        assert_eq!(r.total_reads, 2);
+        assert_eq!(r.max_read_length, 8);
+        assert_eq!(r.mean_read_length, 8.0);
     }
 
     #[test]

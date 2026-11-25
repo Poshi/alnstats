@@ -11,6 +11,9 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::io;
 use std::ops::AddAssign;
+use std::sync::Arc;
+
+use noodles::sam::Header;
 
 /// Relative orientation of the two reads of a pair (Picard `SamPairUtil.PairOrientation`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
@@ -126,6 +129,7 @@ impl Default for InsertSizeParams {
 pub struct InsertSizeStats {
     params: InsertSizeParams,
     histograms: BTreeMap<PairOrientation, Histogram>,
+    header: Arc<Header>,
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -222,10 +226,11 @@ fn widths_around_median(histogram: &Histogram) -> [u64; 11] {
 }
 
 impl InsertSizeStats {
-    pub fn new(params: InsertSizeParams) -> Self {
+    pub fn new(params: InsertSizeParams, header: Arc<Header>) -> Self {
         Self {
             params,
             histograms: BTreeMap::new(),
+            header,
         }
     }
 
@@ -310,6 +315,15 @@ impl Statistic for InsertSizeStats {
 
         let template_length = record.template_length()?;
         if template_length == 0 {
+            return Ok(());
+        }
+
+        // Both reads must be on the same reference sequence
+        let reference_id = record.reference_sequence_id(&self.header).transpose()?;
+        let mate_reference_id = record
+            .mate_reference_sequence_id(&self.header)
+            .transpose()?;
+        if reference_id != mate_reference_id {
             return Ok(());
         }
 
@@ -420,10 +434,13 @@ mod tests {
 
     #[test]
     fn test_zero_min_pct_reports_all_orientations() {
-        let mut stats = InsertSizeStats::new(InsertSizeParams {
-            minimum_pct: 0.0,
-            ..Default::default()
-        });
+        let mut stats = InsertSizeStats::new(
+            InsertSizeParams {
+                minimum_pct: 0.0,
+                ..Default::default()
+            },
+            Arc::default(),
+        );
         let fr = R2 | Flags::MATE_REVERSE_COMPLEMENTED;
         stats.add_record(&pair_record(fr, 100, 300, 300)).unwrap();
 
@@ -470,11 +487,28 @@ mod tests {
     }
 
     #[test]
+    fn test_mate_on_other_reference_is_skipped() {
+        let mut stats = InsertSizeStats::default();
+        let mut record = pair_record(R2 | Flags::MATE_REVERSE_COMPLEMENTED, 100, 300, 300);
+        *record.reference_sequence_id_mut() = Some(0);
+        *record.mate_reference_sequence_id_mut() = Some(1);
+        stats.add_record(&record).unwrap();
+        assert!(stats.histograms.is_empty());
+
+        *record.mate_reference_sequence_id_mut() = Some(0);
+        stats.add_record(&record).unwrap();
+        assert_eq!(stats.histograms[&PairOrientation::FR].count(), 1);
+    }
+
+    #[test]
     fn test_include_duplicates() {
-        let mut stats = InsertSizeStats::new(InsertSizeParams {
-            include_duplicates: true,
-            ..Default::default()
-        });
+        let mut stats = InsertSizeStats::new(
+            InsertSizeParams {
+                include_duplicates: true,
+                ..Default::default()
+            },
+            Arc::default(),
+        );
         let fr = R2 | Flags::MATE_REVERSE_COMPLEMENTED | Flags::DUPLICATE;
         stats.add_record(&pair_record(fr, 100, 300, 300)).unwrap();
         assert_eq!(stats.histograms[&PairOrientation::FR].count(), 1);

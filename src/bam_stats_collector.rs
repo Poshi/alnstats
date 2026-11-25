@@ -2,6 +2,7 @@ use crate::error::AppError;
 use std::any::TypeId;
 use std::collections::HashMap;
 use std::ops::AddAssign;
+use std::sync::Arc;
 
 use noodles::sam::alignment::Record;
 
@@ -46,11 +47,14 @@ impl BamStatsCollector {
         if args.insert_size.is_some() {
             stats.insert(
                 TypeId::of::<InsertSizeStats>(),
-                Box::new(InsertSizeStats::new(InsertSizeParams {
-                    deviations: args.insert_size_deviations,
-                    minimum_pct: f64::from(args.insert_size_min_pct),
-                    include_duplicates: args.include_duplicates,
-                })),
+                Box::new(InsertSizeStats::new(
+                    InsertSizeParams {
+                        deviations: args.insert_size_deviations,
+                        minimum_pct: f64::from(args.insert_size_min_pct),
+                        include_duplicates: args.include_duplicates,
+                    },
+                    Arc::clone(&ctx.header),
+                )),
             );
         }
 
