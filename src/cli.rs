@@ -62,7 +62,7 @@ pub struct Args {
     /// Insert size metrics: minimum fraction of read pairs required to report
     /// a pair orientation
     #[arg(long, default_value_t = 0.05)]
-    pub insert_size_min_pct: f64,
+    pub insert_size_min_pct: f32,
 
     /// Insert size metrics: include reads marked as duplicates
     #[arg(long)]

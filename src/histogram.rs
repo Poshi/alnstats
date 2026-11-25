@@ -22,10 +22,6 @@ impl Histogram {
         self.0.get(&value).copied().unwrap_or(0)
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
     /// Total number of observations.
     pub fn count(&self) -> u64 {
         self.0.values().sum()
@@ -157,7 +153,6 @@ mod tests {
     #[test]
     fn test_empty() {
         let h = Histogram::default();
-        assert!(h.is_empty());
         assert_eq!(h.count(), 0);
         assert_eq!(h.mean(), 0.0);
         assert_eq!(h.median(), 0.0);

@@ -46,7 +46,7 @@ impl BamStatsCollector {
                 TypeId::of::<InsertSizeStats>(),
                 Box::new(InsertSizeStats::new(InsertSizeParams {
                     deviations: args.insert_size_deviations,
-                    minimum_pct: args.insert_size_min_pct,
+                    minimum_pct: f64::from(args.insert_size_min_pct),
                     include_duplicates: args.include_duplicates,
                 })),
             );

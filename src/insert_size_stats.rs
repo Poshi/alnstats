@@ -5,6 +5,8 @@ use crate::error::AppError;
 use crate::histogram::Histogram;
 use crate::statistic::Statistic;
 use noodles::sam::alignment::Record;
+use noodles::sam::alignment::record::Cigar;
+use noodles::sam::alignment::record::data::field::{Tag, Value};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::io;
@@ -23,7 +25,20 @@ fn missing(field: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("missing {field}"))
 }
 
-/// Port of Picard `SamPairUtil.getPairOrientation`.
+/// Reference span of the mate alignment, from the mate CIGAR (`MC` tag), if present.
+fn mate_reference_span(record: &dyn Record) -> io::Result<Option<i64>> {
+    let data = record.data();
+    let Some(value) = data.get(&Tag::MATE_CIGAR).transpose()? else {
+        return Ok(None);
+    };
+    let Value::String(cigar) = value else {
+        return Ok(None);
+    };
+    let span = noodles::sam::record::Cigar::new(cigar).alignment_span()?;
+    Ok(Some(span as i64))
+}
+
+/// Port of htsjdk `SamPairUtil.getPairOrientation` (htsjdk 5.0.0, used by Picard 3.5).
 ///
 /// The record must be paired and both it and its mate must be mapped.
 pub(crate) fn pair_orientation(record: &dyn Record) -> io::Result<PairOrientation> {
@@ -47,16 +62,32 @@ pub(crate) fn pair_orientation(record: &dyn Record) -> io::Result<PairOrientatio
     };
 
     let negative_strand_five_prime = if is_reverse {
+        // Read's 5' position, derived from its CIGAR
         record
             .alignment_end()
             .ok_or_else(|| missing("alignment end"))??
             .get() as i64
     } else {
-        record
-            .alignment_start()
-            .ok_or_else(|| missing("alignment start"))??
-            .get() as i64
-            + i64::from(record.template_length()?)
+        // Mate's 5' position: from the mate CIGAR (MC tag) when available,
+        // otherwise derived from TLEN (htsjdk's CoordMath.getEnd)
+        match mate_reference_span(record)? {
+            Some(span) => {
+                record
+                    .mate_alignment_start()
+                    .ok_or_else(|| missing("mate alignment start"))??
+                    .get() as i64
+                    + span
+                    - 1
+            }
+            None => {
+                record
+                    .alignment_start()
+                    .ok_or_else(|| missing("alignment start"))??
+                    .get() as i64
+                    + i64::from(record.template_length()?)
+                    - 1
+            }
+        }
     };
 
     // Picard 3.5 (htsjdk) considers overlapping 5' ends as FR
@@ -84,7 +115,8 @@ impl Default for InsertSizeParams {
     fn default() -> Self {
         Self {
             deviations: 10.0,
-            minimum_pct: 0.05,
+            // Picard's MINIMUM_PCT is a float
+            minimum_pct: f64::from(0.05_f32),
             include_duplicates: false,
         }
     }
@@ -166,7 +198,7 @@ fn widths_around_median(histogram: &Histogram) -> [u64; 11] {
     let mut low = median;
     let mut high = median;
 
-    while low >= min as f64 || high <= max as f64 {
+    while low >= min as f64 - 1.0 || high <= max as f64 + 1.0 {
         if low >= 0.0 {
             covered += histogram.get(low as u64);
         }
@@ -199,14 +231,25 @@ impl InsertSizeStats {
 
     fn summarize(&self) -> InsertSizeJson {
         let total_inserts: u64 = self.histograms.values().map(Histogram::count).sum();
+        if total_inserts == 0 {
+            return InsertSizeJson {
+                metrics: Vec::new(),
+                histogram: BTreeMap::new(),
+            };
+        }
         let mut metrics = Vec::new();
         let mut histograms = BTreeMap::new();
 
-        for (&orientation, histogram) in &self.histograms {
+        // Picard always keeps the three orientations, even when empty
+        let empty = Histogram::default();
+        for orientation in [
+            PairOrientation::FR,
+            PairOrientation::RF,
+            PairOrientation::Tandem,
+        ] {
+            let histogram = self.histograms.get(&orientation).unwrap_or(&empty);
             let total = histogram.count();
-            if histogram.is_empty()
-                || (total as f64) < total_inserts as f64 * self.params.minimum_pct
-            {
+            if (total as f64) < total_inserts as f64 * self.params.minimum_pct {
                 continue;
             }
 
@@ -358,6 +401,44 @@ mod tests {
         // Same strand: TANDEM
         let tandem = pair_record(R2, 100, 300, 300);
         assert_eq!(pair_orientation(&tandem).unwrap(), PairOrientation::Tandem);
+    }
+
+    #[test]
+    fn test_pair_orientation_uses_mate_cigar() {
+        // Forward read at 100, mate reverse at 300. A (bogus) negative TLEN would
+        // make the TLEN fallback return RF, but the MC tag gives the mate's 5' end
+        let mut record = pair_record(R2 | Flags::MATE_REVERSE_COMPLEMENTED, 100, 300, -50);
+        assert_eq!(pair_orientation(&record).unwrap(), PairOrientation::RF);
+
+        record.data_mut().insert(
+            Tag::MATE_CIGAR,
+            noodles::sam::alignment::record_buf::data::field::Value::from("50M"),
+        );
+        assert_eq!(pair_orientation(&record).unwrap(), PairOrientation::FR);
+        assert_eq!(mate_reference_span(&record).unwrap(), Some(50));
+    }
+
+    #[test]
+    fn test_zero_min_pct_reports_all_orientations() {
+        let mut stats = InsertSizeStats::new(InsertSizeParams {
+            minimum_pct: 0.0,
+            ..Default::default()
+        });
+        let fr = R2 | Flags::MATE_REVERSE_COMPLEMENTED;
+        stats.add_record(&pair_record(fr, 100, 300, 300)).unwrap();
+
+        let summary = stats.summarize();
+        let orientations: Vec<_> = summary.metrics.iter().map(|m| m.pair_orientation).collect();
+        assert_eq!(
+            orientations,
+            vec![
+                PairOrientation::FR,
+                PairOrientation::RF,
+                PairOrientation::Tandem
+            ]
+        );
+        assert_eq!(summary.metrics[1].read_pairs, 0);
+        assert_eq!(summary.metrics[1].mean_insert_size, 0.0);
     }
 
     #[test]
