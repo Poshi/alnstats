@@ -12,7 +12,9 @@ use crate::record_view::{RecordRef, RecordScratch};
 /// Trait to accumulate information from a BAM `Record`.
 ///
 /// This trait is object-safe so it can be used as `Box<dyn Statistic>`.
-pub trait Statistic: Any {
+/// Statistics are `Send`, so they can be filled in by worker threads and
+/// merged afterwards.
+pub trait Statistic: Any + Send {
     /// Accumulate a decoded record into the stats object.
     ///
     /// Only the fields requested by [`Statistic::needs`] are guaranteed to be

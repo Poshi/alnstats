@@ -86,8 +86,8 @@ pub struct Args {
     #[arg(short, long, default_value_t)]
     pub aggregation: Aggregation,
 
-    /// Number of threads used to decompress BAM files
-    /// (default: 2, or 1 on single core machines)
+    /// Number of threads: used to decompress BAM files (default: 2) and to
+    /// decode CRAM files (default: the available cores, up to 8)
     #[arg(short, long)]
     pub threads: Option<std::num::NonZeroUsize>,
 
@@ -123,6 +123,16 @@ impl Args {
 }
 
 impl Args {
+    /// Number of threads used to decode CRAM containers.
+    pub fn cram_threads(&self) -> std::num::NonZeroUsize {
+        const DEFAULT_MAX_THREADS: usize = 8;
+        self.threads.unwrap_or_else(|| {
+            let cores = std::thread::available_parallelism().map_or(1, usize::from);
+            std::num::NonZeroUsize::new(cores.min(DEFAULT_MAX_THREADS))
+                .unwrap_or(std::num::NonZeroUsize::MIN)
+        })
+    }
+
     /// Number of BAM decompression threads to use.
     pub fn decompression_threads(&self) -> std::num::NonZeroUsize {
         // With noodles-bgzf >= 0.50, more threads only add system time: the

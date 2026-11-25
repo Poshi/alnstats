@@ -10,9 +10,7 @@
 //! - Bisulfite sequencing mode, `COLLECT_ALIGNMENT_INFORMATION=false` and custom
 //!   adapters or expected orientations are not supported.
 
-use std::cell::RefCell;
 use std::ops::AddAssign;
-use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 
 use noodles::sam::Header;
@@ -713,7 +711,7 @@ pub struct AlignmentSummaryStats {
     /// Whether the mismatch based metrics have been computed against a reference.
     with_reference: bool,
     header: Arc<Header>,
-    reference: Option<Rc<RefCell<ReferenceCache>>>,
+    reference: Option<ReferenceCache>,
 }
 
 impl AlignmentSummaryStats {
@@ -722,7 +720,7 @@ impl AlignmentSummaryStats {
             max_insert_size,
             with_reference: ctx.reference.is_some(),
             header: Arc::clone(&ctx.header),
-            reference: ctx.reference.clone(),
+            reference: ctx.reference.clone().map(ReferenceCache::new),
             ..Default::default()
         }
     }
@@ -771,8 +769,11 @@ impl Statistic for AlignmentSummaryStats {
             return Ok(());
         }
 
-        let reference = match (&self.reference, flags.is_unmapped() || flags.is_qc_fail()) {
-            (Some(cache), false) => cache.borrow_mut().sequence_for(view.record)?,
+        let reference = match (
+            &mut self.reference,
+            flags.is_unmapped() || flags.is_qc_fail(),
+        ) {
+            (Some(cache), false) => cache.sequence_for(view.record)?,
             _ => None,
         };
         let reference = reference.as_deref().map(Vec::as_slice);

@@ -11,7 +11,7 @@
 - **Alignment Summary Metrics**: Read, alignment, mismatch, clipping and chimera metrics, equivalent to Picard's CollectAlignmentSummaryMetrics.
 - **Aggregation**: Supports aggregating statistics at the Sample or Library level, based on the Read Group information in the alignment header.
 - **Format Support**: Handles BAM, SAM, and CRAM files (CRAM requires a FASTA reference).
-- **Performance**: Real-time progress updates including processing speed and interval duration.
+- **Performance**: Multithreaded BAM decompression and CRAM decoding, with real-time progress updates including processing speed and interval duration.
 
 ## Usage
 
@@ -35,7 +35,7 @@ alnstats [OPTIONS] --input <INPUT>
 | **Alignment summary** | | `--alignment-summary` | Output file path for alignment summary metrics (JSON format). |
 | | | `--max-insert-size` | Pairs with a larger insert size are considered chimeric (default: `100000`). |
 | **Tags** | `-d` | `--duplicate-type-tag` | Tag names used for marking duplicate types (default: `dt`). Can be specified multiple times. |
-| **Threads** | `-t` | `--threads` | Number of threads used to decompress BAM input (default: 2). |
+| **Threads** | `-t` | `--threads` | Number of threads: BAM input is decompressed with them (default: 2) and CRAM containers are decoded in parallel (default: the available cores, up to 8). |
 | **Aggregation** | `-a` | `--aggregation` | Level of data aggregation: `sample` or `library` (default: `library`). |
 | **Verbosity** | `-v` | `--verbose` | Increase logging verbosity (can be used multiple times). |
 | **Help** | `-h` | `--help` | Print help information. |

@@ -1,12 +1,10 @@
 //! Shared context made available to the statistics when they are built.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
-use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use noodles::fasta::Repository;
 use noodles::sam::Header;
@@ -130,29 +128,84 @@ impl SequenceSource for IndexedFasta {
     }
 }
 
-/// Gives access to the reference sequence a record is aligned to.
+/// Reference sequences shared by all the threads.
 ///
-/// Only the last requested reference sequence is kept in memory, so this works
-/// best with coordinate sorted inputs (an unsorted input will work, but it will
-/// reload sequences from disk very often).
-pub struct ReferenceCache {
+/// Each sequence is loaded (and upper cased) once, and kept in memory only while
+/// some [`ReferenceCache`] uses it.
+pub struct ReferenceStore {
     header: Arc<Header>,
-    source: Box<dyn SequenceSource>,
+    source: Mutex<Box<dyn SequenceSource + Send>>,
+    loaded: Mutex<HashMap<usize, Weak<Vec<u8>>>>,
+}
+
+impl ReferenceStore {
+    pub fn new(header: Arc<Header>, source: Box<dyn SequenceSource + Send>) -> Self {
+        Self {
+            header,
+            source: Mutex::new(source),
+            loaded: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The (upper cased) reference sequence with the given index in the header.
+    fn get(&self, id: usize) -> Result<Arc<Vec<u8>>, AppError> {
+        // Holding the lock while loading avoids loading a sequence twice
+        let mut loaded = self.loaded.lock().expect("reference store lock poisoned");
+
+        if let Some(sequence) = loaded.get(&id).and_then(Weak::upgrade) {
+            return Ok(sequence);
+        }
+
+        let Some((name, _)) = self.header.reference_sequences().get_index(id) else {
+            return Err(AppError::Reference(format!(
+                "reference sequence index {id} not found in the header"
+            )));
+        };
+
+        let mut sequence = self
+            .source
+            .lock()
+            .expect("reference source lock poisoned")
+            .load(name)?
+            .ok_or_else(|| {
+                AppError::Reference(format!("sequence {name} not found in the FASTA"))
+            })?;
+        // Comparisons against the reference are case insensitive; upper casing it
+        // once lets them use plain byte comparisons
+        sequence.make_ascii_uppercase();
+        let sequence = Arc::new(sequence);
+
+        loaded.retain(|_, weak| weak.strong_count() > 0);
+        loaded.insert(id, Arc::downgrade(&sequence));
+
+        Ok(sequence)
+    }
+}
+
+/// Gives a statistic access to the reference sequence a record is aligned to.
+///
+/// It keeps the last requested sequence, so this works best with coordinate
+/// sorted inputs (an unsorted input will work, but it will reload sequences
+/// from disk very often).
+pub struct ReferenceCache {
+    store: Arc<ReferenceStore>,
     current: Option<(usize, Arc<Vec<u8>>)>,
 }
 
 impl ReferenceCache {
-    pub fn new(header: Arc<Header>, source: Box<dyn SequenceSource>) -> Self {
+    pub fn new(store: Arc<ReferenceStore>) -> Self {
         Self {
-            header,
-            source,
+            store,
             current: None,
         }
     }
 
     /// The (upper cased) reference sequence the record is aligned to, if any.
     pub fn sequence_for(&mut self, record: &dyn Record) -> Result<Option<Arc<Vec<u8>>>, AppError> {
-        let Some(id) = record.reference_sequence_id(&self.header).transpose()? else {
+        let Some(id) = record
+            .reference_sequence_id(&self.store.header)
+            .transpose()?
+        else {
             return Ok(None);
         };
 
@@ -162,47 +215,29 @@ impl ReferenceCache {
             return Ok(Some(Arc::clone(sequence)));
         }
 
-        let Some((name, _)) = self.header.reference_sequences().get_index(id) else {
-            return Err(AppError::Reference(format!(
-                "reference sequence index {id} not found in the header"
-            )));
-        };
-
-        // Drop the previous sequence from memory before loading the next one
+        // Release the previous sequence before getting the next one
         self.current = None;
-
-        let mut sequence = self.source.load(name)?.ok_or_else(|| {
-            AppError::Reference(format!("sequence {name} not found in the FASTA"))
-        })?;
-        // Comparisons against the reference are case insensitive; upper casing it
-        // once lets them use plain byte comparisons
-        sequence.make_ascii_uppercase();
-        let sequence = Arc::new(sequence);
-
+        let sequence = self.store.get(id)?;
         self.current = Some((id, Arc::clone(&sequence)));
 
         Ok(Some(sequence))
     }
 }
 
-/// Context shared by all the statistics of a run.
+/// Context shared by all the statistics of a run (and all the threads).
 #[derive(Clone, Default)]
 pub struct StatsContext {
     /// The alignment file header.
     pub header: Arc<Header>,
     /// Access to the reference, when a FASTA file has been provided.
-    pub reference: Option<Rc<RefCell<ReferenceCache>>>,
+    pub reference: Option<Arc<ReferenceStore>>,
 }
 
 impl StatsContext {
-    pub fn new<S: SequenceSource + 'static>(header: Arc<Header>, source: Option<S>) -> Self {
+    pub fn new<S: SequenceSource + Send + 'static>(header: Arc<Header>, source: Option<S>) -> Self {
         Self {
-            reference: source.map(|source| {
-                Rc::new(RefCell::new(ReferenceCache::new(
-                    Arc::clone(&header),
-                    Box::new(source),
-                )))
-            }),
+            reference: source
+                .map(|source| Arc::new(ReferenceStore::new(Arc::clone(&header), Box::new(source)))),
             header,
         }
     }
@@ -257,16 +292,29 @@ mod tests {
 
     #[test]
     fn test_sequence_for() {
-        let mut cache = ReferenceCache::new(header(), Box::new(repository()));
+        let store = Arc::new(ReferenceStore::new(header(), Box::new(repository())));
+        let mut cache = ReferenceCache::new(Arc::clone(&store));
 
         assert!(cache.sequence_for(&record(None)).unwrap().is_none());
 
         let chr1 = cache.sequence_for(&record(Some(0))).unwrap().unwrap();
         assert_eq!(chr1.as_slice(), b"ACGTACGT");
 
+        // Another cache shares the loaded sequence
+        let mut other = ReferenceCache::new(Arc::clone(&store));
+        let chr1_again = other.sequence_for(&record(Some(0))).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&chr1, &chr1_again));
+
         let chr2 = cache.sequence_for(&record(Some(1))).unwrap().unwrap();
         assert_eq!(chr2.as_slice(), b"TTTT");
         assert_eq!(cache.current.as_ref().unwrap().0, 1);
+
+        // Once nobody uses a sequence, it is released
+        drop((chr1, chr1_again, other));
+        {
+            let loaded = store.loaded.lock().unwrap();
+            assert!(loaded.get(&0).and_then(Weak::upgrade).is_none());
+        }
 
         assert!(cache.sequence_for(&record(Some(5))).is_err());
     }
