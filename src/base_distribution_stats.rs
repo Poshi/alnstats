@@ -116,9 +116,13 @@ impl BaseDistributionByCycleStats {
             .enumerate()
             .filter_map(|(i, counts)| BaseDistributionByCycleJson::new(1, i + 1, counts));
 
-        let second = self.second_end.iter().enumerate().filter_map(|(i, counts)| {
-            BaseDistributionByCycleJson::new(2, first_end_cycles + i + 1, counts)
-        });
+        let second = self
+            .second_end
+            .iter()
+            .enumerate()
+            .filter_map(|(i, counts)| {
+                BaseDistributionByCycleJson::new(2, first_end_cycles + i + 1, counts)
+            });
 
         first.chain(second).collect()
     }
@@ -132,8 +136,8 @@ impl Statistic for BaseDistributionByCycleStats {
             return Ok(());
         }
 
-        let counts = if flags.is_segmented() && flags.is_last_segment() && !flags.is_first_segment()
-        {
+        // As Picard: paired reads with the second of pair flag (regardless of the first one)
+        let counts = if flags.is_segmented() && flags.is_last_segment() {
             &mut self.second_end
         } else {
             &mut self.first_end
@@ -234,13 +238,22 @@ mod tests {
         stats
             .add_record(&record(Flags::SEGMENTED | Flags::FIRST_SEGMENT, b"T"))
             .unwrap();
-        stats.add_record(&record(Flags::SECONDARY, b"AAAA")).unwrap();
+        // Both first and last segment flags: counted as second end, as Picard does
+        stats
+            .add_record(&record(
+                Flags::SEGMENTED | Flags::FIRST_SEGMENT | Flags::LAST_SEGMENT,
+                b"CC",
+            ))
+            .unwrap();
+        stats
+            .add_record(&record(Flags::SECONDARY, b"AAAA"))
+            .unwrap();
         stats
             .add_record(&record(Flags::SUPPLEMENTARY, b"AAAA"))
             .unwrap();
 
         assert_eq!(stats.first_end, vec![[0, 0, 0, 1, 0]]);
-        assert_eq!(stats.second_end, vec![[0, 0, 1, 0, 0], [0, 0, 1, 0, 0]]);
+        assert_eq!(stats.second_end, vec![[0, 1, 1, 0, 0], [0, 1, 1, 0, 0]]);
     }
 
     #[test]

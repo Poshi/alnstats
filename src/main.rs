@@ -1,6 +1,6 @@
 mod bam_processor;
-mod base_distribution_stats;
 mod bam_stats_collector;
+mod base_distribution_stats;
 mod cigar_ext;
 mod cli;
 mod constants;
