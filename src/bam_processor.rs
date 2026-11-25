@@ -615,6 +615,10 @@ mod tests {
             threads,
             "--base-distribution",
             "bd.json",
+            "--mean-quality-by-cycle",
+            "mq.json",
+            "--quality-distribution",
+            "qd.json",
             "--insert-size",
             "is.json",
             "--alignment-summary",
@@ -642,7 +646,7 @@ mod tests {
         let single = run_all_stats("test_data/test.small.cram", "1");
         let parallel = run_all_stats("test_data/test.small.cram", "4");
 
-        assert_eq!(single.len(), 5);
+        assert_eq!(single.len(), 7);
         let total_reads =
             &single["Library(\"ABA64761\", \"1589AN\") alignment_summary"][2]["TOTAL_READS"];
         // 39018 records, 3 of them supplementary
@@ -656,7 +660,7 @@ mod tests {
         let single = run_all_stats("test_data/test.small.bam", "1");
         let parallel = run_all_stats("test_data/test.small.bam", "4");
 
-        assert_eq!(single.len(), 5);
+        assert_eq!(single.len(), 7);
         assert_eq!(single, parallel);
         // And the same results as the CRAM version of the file
         assert_eq!(single, run_all_stats("test_data/test.small.cram", "2"));

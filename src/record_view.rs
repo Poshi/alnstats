@@ -80,8 +80,9 @@ pub struct RecordView<'a> {
 
 /// Tags most statistics (and the read group dispatch) ask for: for BAM
 /// records they are all found in a single scan when the view is built.
-const COMMON_TAGS: [Tag; 5] = [
+const COMMON_TAGS: [Tag; 6] = [
     Tag::READ_GROUP,
+    Tag::ORIGINAL_QUALITY_SCORES,
     Tag::MATE_CIGAR,
     Tag::MATE_MAPPING_QUALITY,
     Tag::OTHER_ALIGNMENTS,
@@ -210,6 +211,22 @@ fn scan_bam_aux<'a, const N: usize>(
 }
 
 impl RecordView<'_> {
+    /// Decode the original quality scores (`OQ` tag, Phred+33) into `dst`.
+    ///
+    /// Returns `false` when the record has no (or an empty) `OQ` tag, as
+    /// htsjdk's `getOriginalBaseQualities` returning `null`.
+    pub fn original_quality_scores(&self, dst: &mut Vec<u8>) -> bool {
+        let [oq] = self.tags([Tag::ORIGINAL_QUALITY_SCORES]);
+        match oq.as_ref().and_then(TagValue::as_bytes) {
+            Some(oq) if !oq.is_empty() => {
+                dst.clear();
+                dst.extend(oq.iter().map(|&q| q.wrapping_sub(33)));
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Find the wanted data fields (in a single pass, if not already known).
     pub fn tags<const N: usize>(&self, wanted: [Tag; N]) -> [Option<TagValue<'_>>; N] {
         if let Some(common) = &self.common_tags {

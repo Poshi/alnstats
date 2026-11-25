@@ -49,6 +49,16 @@ pub struct Args {
     #[arg(long, value_name = "FILE")]
     pub base_distribution: Option<String>,
 
+    /// Output file for the mean quality by cycle
+    /// (equivalent to Picard MeanQualityByCycle)
+    #[arg(long, value_name = "FILE")]
+    pub mean_quality_by_cycle: Option<String>,
+
+    /// Output file for the quality score distribution
+    /// (equivalent to Picard QualityScoreDistribution)
+    #[arg(long, value_name = "FILE")]
+    pub quality_distribution: Option<String>,
+
     /// Output file for the insert size metrics
     /// (equivalent to Picard CollectInsertSizeMetrics)
     #[arg(long, value_name = "FILE")]
@@ -103,6 +113,8 @@ impl Args {
             StatisticKind::YieldPE | StatisticKind::YieldSE => self.yield_out.as_ref(),
             StatisticKind::Duplicate => self.metrics.as_ref(),
             StatisticKind::BaseDistributionByCycle => self.base_distribution.as_ref(),
+            StatisticKind::MeanQualityByCycle => self.mean_quality_by_cycle.as_ref(),
+            StatisticKind::QualityScoreDistribution => self.quality_distribution.as_ref(),
             StatisticKind::InsertSize => self.insert_size.as_ref(),
             StatisticKind::AlignmentSummary => self.alignment_summary.as_ref(),
         }
@@ -114,6 +126,8 @@ impl Args {
             &self.yield_out,
             &self.metrics,
             &self.base_distribution,
+            &self.mean_quality_by_cycle,
+            &self.quality_distribution,
             &self.insert_size,
             &self.alignment_summary,
         ]

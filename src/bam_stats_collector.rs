@@ -12,6 +12,8 @@ use crate::base_distribution_stats::BaseDistributionByCycleStats;
 use crate::cli::Args;
 use crate::duplicate_stats::DuplicateStats;
 use crate::insert_size_stats::{InsertSizeParams, InsertSizeStats};
+use crate::mean_quality_by_cycle_stats::MeanQualityByCycleStats;
+use crate::quality_distribution_stats::QualityScoreDistributionStats;
 use crate::record_view::{Needs, RecordView};
 use crate::statistic::Statistic;
 use crate::stats_context::StatsContext;
@@ -64,6 +66,20 @@ impl BamStatsCollector {
             stats.insert(
                 TypeId::of::<AlignmentSummaryStats>(),
                 Box::new(AlignmentSummaryStats::new(ctx, args.max_insert_size)),
+            );
+        }
+
+        if args.mean_quality_by_cycle.is_some() {
+            stats.insert(
+                TypeId::of::<MeanQualityByCycleStats>(),
+                Box::new(MeanQualityByCycleStats::default()),
+            );
+        }
+
+        if args.quality_distribution.is_some() {
+            stats.insert(
+                TypeId::of::<QualityScoreDistributionStats>(),
+                Box::new(QualityScoreDistributionStats::default()),
             );
         }
 

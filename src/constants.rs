@@ -33,6 +33,8 @@ pub enum StatisticKind {
     YieldSE,
     Duplicate,
     BaseDistributionByCycle,
+    MeanQualityByCycle,
+    QualityScoreDistribution,
     InsertSize,
     AlignmentSummary,
 }

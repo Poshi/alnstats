@@ -7,6 +7,8 @@
 - **Yield Statistics**: Computes read counts, total bases, and clipped yield for both single-end (SE) and paired-end (PE) data.
 - **Duplicate Statistics**: Provides detailed metrics on duplication rates, optical duplicates, and estimated library size.
 - **Base Distribution by Cycle**: Per-cycle base composition, equivalent to Picard's CollectBaseDistributionByCycle.
+- **Mean Quality by Cycle**: Mean base quality per sequencing cycle, equivalent to Picard's MeanQualityByCycle.
+- **Quality Score Distribution**: Number of bases per quality score, equivalent to Picard's QualityScoreDistribution.
 - **Insert Size Metrics**: Insert size distribution per pair orientation, equivalent to Picard's CollectInsertSizeMetrics.
 - **Alignment Summary Metrics**: Read, alignment, mismatch, clipping and chimera metrics, equivalent to Picard's CollectAlignmentSummaryMetrics.
 - **Aggregation**: Supports aggregating statistics at the Sample or Library level, based on the Read Group information in the alignment header.
@@ -28,6 +30,8 @@ alnstats [OPTIONS] --input <INPUT>
 | **Metrics** | `-m` | `--metrics` | Output file path for duplicate metrics (JSON format). |
 | **Yield** | `-y` | `--yield` | Output file path for aggregate yield results (JSON format). |
 | **Base distribution** | | `--base-distribution` | Output file path for base distribution by cycle metrics (JSON format). |
+| **Mean quality** | | `--mean-quality-by-cycle` | Output file path for the mean quality by cycle (JSON format). |
+| **Quality distribution** | | `--quality-distribution` | Output file path for the quality score distribution (JSON format). |
 | **Insert size** | | `--insert-size` | Output file path for insert size metrics (JSON format). |
 | | | `--insert-size-deviations` | Histogram trimming for mean/SD, in MADs around the median (default: `10.0`). |
 | | | `--insert-size-min-pct` | Minimum fraction of pairs needed to report an orientation (default: `0.05`). |
@@ -89,6 +93,26 @@ Equivalent to Picard's `CollectBaseDistributionByCycle`. For each aggregation ke
 | `READ_END` | `1` for first end (or unpaired) reads, `2` for second end reads. |
 | `CYCLE` | The sequencing cycle (1-based). |
 | `PCT_A`, `PCT_C`, `PCT_G`, `PCT_T`, `PCT_N` | Percentage of each base call in that cycle. |
+
+### Mean Quality by Cycle (`--mean-quality-by-cycle`)
+
+Equivalent to Picard's `MeanQualityByCycle`. For each aggregation key, a list of rows (one per cycle) is produced. Secondary and supplementary alignments are ignored. As in Picard, the cycle order is reversed for reads aligned to the negative strand, second end cycles are numbered after the last first end cycle, and first end cycles whose qualities are all 0 are not reported.
+
+| Field | Description |
+| :--- | :--- |
+| `CYCLE` | The sequencing cycle (1-based). |
+| `MEAN_QUALITY` | Mean base quality in that cycle. |
+| `MEAN_ORIGINAL_QUALITY` | Mean original base quality (`OQ` tag) in that cycle; only present when some read has an `OQ` tag. |
+
+### Quality Score Distribution (`--quality-distribution`)
+
+Equivalent to Picard's `QualityScoreDistribution`. For each aggregation key, a list of rows (one per observed quality score) is produced. Secondary and supplementary alignments, and no-call bases (`N`), are ignored.
+
+| Field | Description |
+| :--- | :--- |
+| `QUALITY` | The base quality score. |
+| `COUNT_OF_Q` | Number of bases with that quality. |
+| `COUNT_OF_OQ` | Number of bases with that original quality (`OQ` tag); only present when some read has an `OQ` tag. |
 
 ### Insert Size Metrics (`--insert-size`)
 

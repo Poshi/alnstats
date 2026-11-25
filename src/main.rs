@@ -11,6 +11,8 @@ mod error;
 mod histogram;
 mod insert_size_stats;
 mod math;
+mod mean_quality_by_cycle_stats;
+mod quality_distribution_stats;
 mod record_view;
 mod statistic;
 mod stats_context;

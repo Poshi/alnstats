@@ -54,7 +54,7 @@ const ADAPTERS: [&[u8]; 6] = [
     b"AGATCGGAAGAGCACACGTCTGAACTCCAGTCACNNNNNNNNATCTCGTATGCCGTCTTCTGCTTG",
 ];
 
-fn is_no_call(base: u8) -> bool {
+pub(crate) fn is_no_call(base: u8) -> bool {
     matches!(base, b'N' | b'n' | b'.')
 }
 
