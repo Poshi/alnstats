@@ -8,6 +8,7 @@
 - **Duplicate Statistics**: Provides detailed metrics on duplication rates, optical duplicates, and estimated library size.
 - **Base Distribution by Cycle**: Per-cycle base composition, equivalent to Picard's CollectBaseDistributionByCycle.
 - **Insert Size Metrics**: Insert size distribution per pair orientation, equivalent to Picard's CollectInsertSizeMetrics.
+- **Alignment Summary Metrics**: Read, alignment, mismatch, clipping and chimera metrics, equivalent to Picard's CollectAlignmentSummaryMetrics.
 - **Aggregation**: Supports aggregating statistics at the Sample or Library level, based on the Read Group information in the alignment header.
 - **Format Support**: Handles BAM, SAM, and CRAM files (CRAM requires a FASTA reference).
 - **Performance**: Real-time progress updates including processing speed and interval duration.
@@ -23,7 +24,7 @@ alnstats [OPTIONS] --input <INPUT>
 | Option | Short | Long | Description |
 | :--- | :--- | :--- | :--- |
 | **Input** | `-i` | `--input` | **Required**. The alignment file (BAM/SAM/CRAM) to process. |
-| **FASTA** | `-f` | `--fasta` | The reference FASTA file. Required for decoding CRAM files. |
+| **FASTA** | `-f` | `--fasta` | The reference FASTA file (indexed). Required for decoding CRAM files and for the mismatch metrics of `--alignment-summary`. |
 | **Metrics** | `-m` | `--metrics` | Output file path for duplicate metrics (JSON format). |
 | **Yield** | `-y` | `--yield` | Output file path for aggregate yield results (JSON format). |
 | **Base distribution** | | `--base-distribution` | Output file path for base distribution by cycle metrics (JSON format). |
@@ -31,6 +32,8 @@ alnstats [OPTIONS] --input <INPUT>
 | | | `--insert-size-deviations` | Histogram trimming for mean/SD, in MADs around the median (default: `10.0`). |
 | | | `--insert-size-min-pct` | Minimum fraction of pairs needed to report an orientation (default: `0.05`). |
 | | | `--include-duplicates` | Include duplicate reads in the insert size metrics. |
+| **Alignment summary** | | `--alignment-summary` | Output file path for alignment summary metrics (JSON format). |
+| | | `--max-insert-size` | Pairs with a larger insert size are considered chimeric (default: `100000`). |
 | **Tags** | `-d` | `--duplicate-type-tag` | Tag names used for marking duplicate types (default: `dt`). Can be specified multiple times. |
 | **Aggregation** | `-a` | `--aggregation` | Level of data aggregation: `sample` or `library` (default: `library`). |
 | **Verbosity** | `-v` | `--verbose` | Increase logging verbosity (can be used multiple times). |
@@ -105,6 +108,38 @@ For each aggregation key the output contains:
 | `READ_PAIRS` | Number of pairs in this orientation. |
 | `PAIR_ORIENTATION` | `FR`, `RF` or `TANDEM`. |
 | `WIDTH_OF_X_PERCENT` | Width of the window centered on the median holding X% of the pairs (X = 10, 20, ..., 90, 95, 99). |
+
+### Alignment Summary Metrics (`--alignment-summary`)
+
+Equivalent to Picard's `CollectAlignmentSummaryMetrics`. For each aggregation key, a list of rows is produced, one per `CATEGORY`: `FIRST_OF_PAIR`, `SECOND_OF_PAIR` and `PAIR` for paired reads, and `UNPAIRED` for fragment reads (a category is only present when it has reads).
+
+As in Picard, secondary alignments are ignored, and supplementary alignments only contribute to the base level metrics (aligned bases, mismatches, indels), not to the read counts. A read is considered high quality (`HQ`) when its mapping quality is at least 20.
+
+Unlike Picard, which needs a reference for any alignment metric, only `PF_HQ_MEDIAN_MISMATCHES`, `PF_MISMATCH_RATE` and `PF_HQ_ERROR_RATE` require the `--fasta` reference; without it they are `null`. The reference is loaded one sequence at a time, so a coordinate sorted input is recommended.
+
+| Field | Description |
+| :--- | :--- |
+| `TOTAL_READS` | Total number of primary reads. |
+| `PF_READS`, `PCT_PF_READS` | Reads passing the vendor quality filter, and their fraction of `TOTAL_READS`. |
+| `PF_NOISE_READS` | PF reads marked as noise (`XN:i:1`). |
+| `PF_READS_ALIGNED`, `PCT_PF_READS_ALIGNED` | PF reads aligned to the reference, and their fraction of `PF_READS`. |
+| `PF_ALIGNED_BASES` | Aligned bases (`M`, `=`, `X`) of the PF aligned reads. |
+| `PF_HQ_ALIGNED_READS`, `PF_HQ_ALIGNED_BASES` | Same as above, for high quality reads. |
+| `PF_HQ_ALIGNED_Q20_BASES` | High quality aligned bases with a base quality of at least 20. |
+| `PF_HQ_MEDIAN_MISMATCHES` | Median number of mismatches in high quality reads (needs `--fasta`). |
+| `PF_MISMATCH_RATE` | Mismatching aligned bases / `PF_ALIGNED_BASES` (needs `--fasta`). |
+| `PF_HQ_ERROR_RATE` | Mismatching HQ aligned bases / `PF_HQ_ALIGNED_BASES` (needs `--fasta`). |
+| `PF_INDEL_RATE` | Insertion and deletion events / `PF_ALIGNED_BASES`. |
+| `MEAN_READ_LENGTH`, `SD_READ_LENGTH`, `MEDIAN_READ_LENGTH`, `MAD_READ_LENGTH`, `MIN_READ_LENGTH`, `MAX_READ_LENGTH` | Read length distribution (stored bases, hard clips excluded). |
+| `MEAN_ALIGNED_READ_LENGTH` | `PF_ALIGNED_BASES` / `PF_READS_ALIGNED`. |
+| `READS_ALIGNED_IN_PAIRS`, `PCT_READS_ALIGNED_IN_PAIRS` | Aligned reads whose mate is also aligned. |
+| `PF_READS_IMPROPER_PAIRS`, `PCT_PF_READS_IMPROPER_PAIRS` | Aligned paired reads not flagged as properly paired. |
+| `BAD_CYCLES` | Cycles where at least 80% of the reads have a no-call. |
+| `STRAND_BALANCE` | Fraction of aligned reads on the forward strand. |
+| `PCT_CHIMERAS` | Fraction of HQ pairs mapped to different chromosomes, with an insert size above `--max-insert-size`, with an orientation other than `FR`, or with a supplementary alignment (`SA` tag). |
+| `PCT_ADAPTER` | Fraction of PF unmapped reads starting with a known Illumina adapter sequence. |
+| `PCT_SOFTCLIP`, `PCT_HARDCLIP` | Soft/hard clipped bases of PF aligned reads / `PF_ALIGNED_BASES`. |
+| `AVG_POS_3PRIME_SOFTCLIP_LENGTH` | Average length of the 3' soft clip, among reads with one. |
 
 ## Requirements
 

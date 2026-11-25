@@ -1,3 +1,4 @@
+mod alignment_summary_stats;
 mod bam_processor;
 mod bam_stats_collector;
 mod base_distribution_stats;
@@ -10,6 +11,7 @@ mod histogram;
 mod insert_size_stats;
 mod math;
 mod statistic;
+mod stats_context;
 mod writer;
 mod yield_stats;
 

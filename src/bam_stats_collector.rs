@@ -5,11 +5,13 @@ use std::ops::AddAssign;
 
 use noodles::sam::alignment::Record;
 
+use crate::alignment_summary_stats::AlignmentSummaryStats;
 use crate::base_distribution_stats::BaseDistributionByCycleStats;
 use crate::cli::Args;
 use crate::duplicate_stats::DuplicateStats;
 use crate::insert_size_stats::{InsertSizeParams, InsertSizeStats};
 use crate::statistic::Statistic;
+use crate::stats_context::StatsContext;
 use crate::yield_stats::PEYieldStats;
 
 pub struct BamStatsCollector {
@@ -17,7 +19,7 @@ pub struct BamStatsCollector {
 }
 
 impl BamStatsCollector {
-    pub fn new(args: &Args) -> Self {
+    pub fn new(args: &Args, ctx: &StatsContext) -> Self {
         let mut stats: HashMap<TypeId, Box<dyn Statistic>> = HashMap::new();
 
         if args.metrics.is_some() {
@@ -49,6 +51,13 @@ impl BamStatsCollector {
                     minimum_pct: f64::from(args.insert_size_min_pct),
                     include_duplicates: args.include_duplicates,
                 })),
+            );
+        }
+
+        if args.alignment_summary.is_some() {
+            stats.insert(
+                TypeId::of::<AlignmentSummaryStats>(),
+                Box::new(AlignmentSummaryStats::new(ctx, args.max_insert_size)),
             );
         }
 
@@ -85,14 +94,14 @@ mod tests {
     #[test]
     fn test_new_no_stats() {
         let args = Args::parse_from(&["bamstats", "-i", "test.bam"]);
-        let collector = BamStatsCollector::new(&args);
+        let collector = BamStatsCollector::new(&args, &StatsContext::default());
         assert!(collector.stats.is_empty());
     }
 
     #[test]
     fn test_new_with_metrics() {
         let args = Args::parse_from(&["bamstats", "-i", "test.bam", "-m", "metrics.txt"]);
-        let collector = BamStatsCollector::new(&args);
+        let collector = BamStatsCollector::new(&args, &StatsContext::default());
         assert_eq!(collector.stats.len(), 1);
         assert!(
             collector
@@ -104,7 +113,7 @@ mod tests {
     #[test]
     fn test_new_with_yield() {
         let args = Args::parse_from(&["bamstats", "-i", "test.bam", "--yield", "yield.txt"]);
-        let collector = BamStatsCollector::new(&args);
+        let collector = BamStatsCollector::new(&args, &StatsContext::default());
         assert_eq!(collector.stats.len(), 1);
         assert!(collector.stats.contains_key(&TypeId::of::<PEYieldStats>()));
     }
@@ -118,7 +127,7 @@ mod tests {
             "--base-distribution",
             "bd.json",
         ]);
-        let collector = BamStatsCollector::new(&args);
+        let collector = BamStatsCollector::new(&args, &StatsContext::default());
         assert_eq!(collector.stats.len(), 1);
         assert!(
             collector
@@ -130,12 +139,30 @@ mod tests {
     #[test]
     fn test_new_with_insert_size() {
         let args = Args::parse_from(&["bamstats", "-i", "test.bam", "--insert-size", "is.json"]);
-        let collector = BamStatsCollector::new(&args);
+        let collector = BamStatsCollector::new(&args, &StatsContext::default());
         assert_eq!(collector.stats.len(), 1);
         assert!(
             collector
                 .stats
                 .contains_key(&TypeId::of::<InsertSizeStats>())
+        );
+    }
+
+    #[test]
+    fn test_new_with_alignment_summary() {
+        let args = Args::parse_from(&[
+            "bamstats",
+            "-i",
+            "test.bam",
+            "--alignment-summary",
+            "asm.json",
+        ]);
+        let collector = BamStatsCollector::new(&args, &StatsContext::default());
+        assert_eq!(collector.stats.len(), 1);
+        assert!(
+            collector
+                .stats
+                .contains_key(&TypeId::of::<AlignmentSummaryStats>())
         );
     }
 
@@ -150,7 +177,7 @@ mod tests {
             "--yield",
             "yield.txt",
         ]);
-        let collector = BamStatsCollector::new(&args);
+        let collector = BamStatsCollector::new(&args, &StatsContext::default());
         assert_eq!(collector.stats.len(), 2);
         assert!(
             collector
@@ -171,8 +198,8 @@ mod tests {
             "--yield",
             "yield.txt",
         ]);
-        let mut collector1 = BamStatsCollector::new(&args);
-        let mut collector2 = BamStatsCollector::new(&args);
+        let mut collector1 = BamStatsCollector::new(&args, &StatsContext::default());
+        let mut collector2 = BamStatsCollector::new(&args, &StatsContext::default());
 
         let dup_stats1 =
             DuplicateStats::for_test(HashSet::from_iter(vec![*b"XT"]), 0, 0, 0, 10, 0, 0, 0);
@@ -198,7 +225,7 @@ mod tests {
     #[test]
     fn test_add_assign_panic() {
         let args1 = Args::parse_from(&["bamstats", "-i", "test.bam", "-m", "metrics.txt"]);
-        let mut collector1 = BamStatsCollector::new(&args1);
+        let mut collector1 = BamStatsCollector::new(&args1, &StatsContext::default());
 
         let args2 = Args::parse_from(&[
             "bamstats",
@@ -209,7 +236,7 @@ mod tests {
             "--yield",
             "yield.txt",
         ]);
-        let collector2 = BamStatsCollector::new(&args2);
+        let collector2 = BamStatsCollector::new(&args2, &StatsContext::default());
 
         collector1 += &collector2;
     }
@@ -225,7 +252,7 @@ mod tests {
             "--yield",
             "yield.txt",
         ]);
-        let mut collector = BamStatsCollector::new(&args);
+        let mut collector = BamStatsCollector::new(&args, &StatsContext::default());
         let record = noodles::sam::alignment::RecordBuf::builder()
             .set_flags(noodles::sam::alignment::record::Flags::empty())
             .build();

@@ -3,6 +3,15 @@ use noodles::sam::alignment::record::cigar::op::Kind;
 
 pub trait CigarExt {
     fn query_alignment_length(&self) -> u32;
+
+    /// Total length of the operations of the given kind.
+    fn total_of(&self, kind: Kind) -> u32;
+
+    /// Number of insertion and deletion operations.
+    fn indel_events(&self) -> u32;
+
+    /// Length of the soft clip at the 3' end of the read (ignoring hard clips).
+    fn three_prime_soft_clip(&self, is_reverse: bool) -> u32;
 }
 
 impl<C> CigarExt for C
@@ -18,6 +27,35 @@ where
                 _ => 0,
             }
         })
+    }
+
+    fn total_of(&self, kind: Kind) -> u32 {
+        self.iter()
+            .filter_map(Result::ok)
+            .filter(|op| op.kind() == kind)
+            .map(|op| op.len() as u32)
+            .sum()
+    }
+
+    fn indel_events(&self) -> u32 {
+        self.iter()
+            .filter_map(Result::ok)
+            .filter(|op| matches!(op.kind(), Kind::Insertion | Kind::Deletion))
+            .count() as u32
+    }
+
+    fn three_prime_soft_clip(&self, is_reverse: bool) -> u32 {
+        let ops: Vec<_> = self.iter().filter_map(Result::ok).collect();
+        let mut from_three_prime: Box<dyn Iterator<Item = _>> = if is_reverse {
+            Box::new(ops.iter())
+        } else {
+            Box::new(ops.iter().rev())
+        };
+
+        from_three_prime
+            .find(|op| op.kind() != Kind::HardClip)
+            .filter(|op| op.kind() == Kind::SoftClip)
+            .map_or(0, |op| op.len() as u32)
     }
 }
 
@@ -60,6 +98,26 @@ mod tests {
     fn test_empty_cigar() {
         let cigar = Cigar::new(b"");
         assert_eq!(cigar.query_alignment_length(), 0);
+    }
+
+    #[test]
+    fn test_total_of_and_indels() {
+        let cigar = Cigar::new(b"5H3S10M2I5M1D4M2S");
+        assert_eq!(cigar.total_of(Kind::SoftClip), 5);
+        assert_eq!(cigar.total_of(Kind::HardClip), 5);
+        assert_eq!(cigar.total_of(Kind::Match), 19);
+        assert_eq!(cigar.indel_events(), 2);
+    }
+
+    #[test]
+    fn test_three_prime_soft_clip() {
+        let cigar = Cigar::new(b"5H3S10M2S4H");
+        assert_eq!(cigar.three_prime_soft_clip(false), 2);
+        assert_eq!(cigar.three_prime_soft_clip(true), 3);
+        let cigar = Cigar::new(b"3S10M");
+        assert_eq!(cigar.three_prime_soft_clip(false), 0);
+        assert_eq!(cigar.three_prime_soft_clip(true), 3);
+        assert_eq!(Cigar::new(b"").three_prime_soft_clip(false), 0);
     }
 
     #[test]

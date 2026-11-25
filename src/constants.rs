@@ -34,6 +34,7 @@ pub enum StatisticKind {
     Duplicate,
     BaseDistributionByCycle,
     InsertSize,
+    AlignmentSummary,
 }
 
 /// Frequency of user updates

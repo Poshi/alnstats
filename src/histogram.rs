@@ -91,6 +91,11 @@ impl Histogram {
         median_of(deviations.into_iter())
     }
 
+    /// The counts of every observed value, sorted by value.
+    pub fn iter_counts(&self) -> impl Iterator<Item = u64> + '_ {
+        self.0.values().copied()
+    }
+
     /// Remove all the values above `width`.
     pub fn trim_by_width(&mut self, width: u64) {
         self.0.retain(|&k, _| k <= width);

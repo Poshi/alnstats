@@ -2,6 +2,7 @@ use crate::bam_stats_collector::BamStatsCollector;
 use crate::cli::{Aggregation, Args};
 use crate::constants::{RECORDS_LOG_INTERVAL, ReadGroupTag, UNKNOWN};
 use crate::error::AppError;
+use crate::stats_context::StatsContext;
 use log::{info, trace, warn};
 
 use noodles::fasta::Repository;
@@ -12,6 +13,7 @@ use noodles::sam::alignment::Record;
 use noodles::sam::alignment::record::data::field::{Tag, Value};
 use noodles_util::alignment::io::reader::Builder;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(PartialEq, Eq, Hash, Clone, Debug)]
@@ -62,12 +64,17 @@ fn get_rg_info<'a>(rg_map: Option<&'a HashMap<String, String>>, tag: &str) -> St
 pub type StatsPerRG = HashMap<String, BamStatsCollector>;
 pub type StatsPerKey = HashMap<AggregationKey, BamStatsCollector>;
 
-fn process_single_record(stats_per_rg: &mut StatsPerRG, record: &dyn Record, args: &Args) {
+fn process_single_record(
+    stats_per_rg: &mut StatsPerRG,
+    record: &dyn Record,
+    args: &Args,
+    ctx: &StatsContext,
+) {
     let rg_id = get_rg_tag(record).unwrap_or_else(|| UNKNOWN.to_string());
 
     let collector = stats_per_rg
         .entry(rg_id)
-        .or_insert_with(|| BamStatsCollector::new(args));
+        .or_insert_with(|| BamStatsCollector::new(args, ctx));
 
     if let Err(e) = collector.add_record(record) {
         warn!("Error processing record: {}", e);
@@ -77,13 +84,18 @@ fn process_single_record(stats_per_rg: &mut StatsPerRG, record: &dyn Record, arg
 pub fn process_bam(aln_filename: &String, args: &Args) -> Result<(Header, StatsPerRG), AppError> {
     let mut builder = Builder::default();
 
-    if let Some(fasta) = &args.fasta {
-        let repository = indexed_reader::Builder::default()
-            .build_from_path(fasta)
-            .map(IndexedReader::new)
-            .map(Repository::new)?;
+    let repository = match &args.fasta {
+        Some(fasta) => Some(
+            indexed_reader::Builder::default()
+                .build_from_path(fasta)
+                .map(IndexedReader::new)
+                .map(Repository::new)?,
+        ),
+        None => None,
+    };
 
-        builder = builder.set_reference_sequence_repository(repository);
+    if let Some(repository) = &repository {
+        builder = builder.set_reference_sequence_repository(repository.clone());
     }
 
     // Open input file
@@ -93,6 +105,9 @@ pub fn process_bam(aln_filename: &String, args: &Args) -> Result<(Header, StatsP
     // Read the header to position the file pointer
     trace!("Reading alignment header...");
     let header = reader.read_header()?;
+
+    // Statistics comparing against the reference get their own handle to it
+    let ctx = StatsContext::new(Arc::new(header.clone()), repository);
 
     let mut stats_per_rg: StatsPerRG = HashMap::new();
 
@@ -114,7 +129,7 @@ pub fn process_bam(aln_filename: &String, args: &Args) -> Result<(Header, StatsP
     trace!("Processing alignment records...");
     for (i, rec) in reader.records(&header).enumerate() {
         match rec {
-            Ok(record) => process_single_record(&mut stats_per_rg, &record, args),
+            Ok(record) => process_single_record(&mut stats_per_rg, &record, args, &ctx),
             Err(e) => warn!("Error reading record {i}: {e}"),
         }
 
@@ -183,7 +198,7 @@ pub fn aggregate_stats(
 
         let target_stats_collector = aggregated_stats
             .entry(aggregation_key)
-            .or_insert_with(|| BamStatsCollector::new(args));
+            .or_insert_with(|| BamStatsCollector::new(args, &StatsContext::default()));
 
         *target_stats_collector += stats_collector;
     }
@@ -260,7 +275,7 @@ mod tests {
         ]);
         let mut stats_per_rg = StatsPerRG::new();
 
-        let mut collector1 = BamStatsCollector::new(&args);
+        let mut collector1 = BamStatsCollector::new(&args, &StatsContext::default());
         let dup_stats1 = DuplicateStats::for_test(
             HashSet::from_iter(vec![DEFAULT_DUP_TAG.as_bytes().try_into().unwrap()]),
             10,
@@ -276,7 +291,7 @@ mod tests {
             .insert(TypeId::of::<DuplicateStats>(), Box::new(dup_stats1));
         stats_per_rg.insert("rg1".to_string(), collector1);
 
-        let mut collector2 = BamStatsCollector::new(&args);
+        let mut collector2 = BamStatsCollector::new(&args, &StatsContext::default());
         let dup_stats2 = DuplicateStats::for_test(
             HashSet::from_iter(vec![DEFAULT_DUP_TAG.as_bytes().try_into().unwrap()]),
             20,
@@ -333,7 +348,7 @@ mod tests {
         ]);
         let mut stats_per_rg = StatsPerRG::new();
 
-        let mut collector1 = BamStatsCollector::new(&args);
+        let mut collector1 = BamStatsCollector::new(&args, &StatsContext::default());
         let dup_stats1 = DuplicateStats::for_test(
             HashSet::from_iter(vec![DEFAULT_DUP_TAG.as_bytes().try_into().unwrap()]),
             10,
@@ -349,7 +364,7 @@ mod tests {
             .insert(TypeId::of::<DuplicateStats>(), Box::new(dup_stats1));
         stats_per_rg.insert("rg1".to_string(), collector1);
 
-        let mut collector2 = BamStatsCollector::new(&args);
+        let mut collector2 = BamStatsCollector::new(&args, &StatsContext::default());
         let dup_stats2 = DuplicateStats::for_test(
             HashSet::from_iter(vec![DEFAULT_DUP_TAG.as_bytes().try_into().unwrap()]),
             20,
@@ -408,7 +423,7 @@ mod tests {
         ]);
         let mut stats_per_rg = StatsPerRG::new();
 
-        let mut collector1 = BamStatsCollector::new(&args);
+        let mut collector1 = BamStatsCollector::new(&args, &StatsContext::default());
         let dup_stats1 = DuplicateStats::for_test(
             HashSet::from_iter(vec![DEFAULT_DUP_TAG.as_bytes().try_into().unwrap()]),
             10,
@@ -424,7 +439,7 @@ mod tests {
             .insert(TypeId::of::<DuplicateStats>(), Box::new(dup_stats1));
         stats_per_rg.insert("rg1".to_string(), collector1);
 
-        let mut collector2 = BamStatsCollector::new(&args);
+        let mut collector2 = BamStatsCollector::new(&args, &StatsContext::default());
         let dup_stats2 = DuplicateStats::for_test(
             HashSet::from_iter(vec![DEFAULT_DUP_TAG.as_bytes().try_into().unwrap()]),
             20,

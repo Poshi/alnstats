@@ -68,6 +68,16 @@ pub struct Args {
     #[arg(long)]
     pub include_duplicates: bool,
 
+    /// Output file for the alignment summary metrics
+    /// (equivalent to Picard CollectAlignmentSummaryMetrics).
+    /// Mismatch based metrics are only computed when a FASTA reference is provided.
+    #[arg(long, value_name = "FILE")]
+    pub alignment_summary: Option<String>,
+
+    /// Alignment summary metrics: pairs with a larger insert size are considered chimeric
+    #[arg(long, default_value_t = 100_000)]
+    pub max_insert_size: u64,
+
     /// The tag names used for marking the duplicate type
     #[arg(short, long, default_values=&[DEFAULT_DUP_TAG])]
     pub duplicate_type_tag: Vec<String>,
@@ -89,6 +99,7 @@ impl Args {
             StatisticKind::Duplicate => self.metrics.as_ref(),
             StatisticKind::BaseDistributionByCycle => self.base_distribution.as_ref(),
             StatisticKind::InsertSize => self.insert_size.as_ref(),
+            StatisticKind::AlignmentSummary => self.alignment_summary.as_ref(),
         }
     }
 
@@ -99,6 +110,7 @@ impl Args {
             &self.metrics,
             &self.base_distribution,
             &self.insert_size,
+            &self.alignment_summary,
         ]
         .into_iter()
         .flatten()
