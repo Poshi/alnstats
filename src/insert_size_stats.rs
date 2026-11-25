@@ -59,11 +59,14 @@ pub(crate) fn pair_orientation(record: &dyn Record) -> io::Result<PairOrientatio
             + i64::from(record.template_length()?)
     };
 
-    Ok(if positive_strand_five_prime < negative_strand_five_prime {
-        PairOrientation::FR
-    } else {
-        PairOrientation::RF
-    })
+    // Picard 3.5 (htsjdk) considers overlapping 5' ends as FR
+    Ok(
+        if positive_strand_five_prime <= negative_strand_five_prime {
+            PairOrientation::FR
+        } else {
+            PairOrientation::RF
+        },
+    )
 }
 
 /// Parameters controlling the insert size metrics, with Picard's defaults.
@@ -338,6 +341,19 @@ mod tests {
         // Forward read at 300, mate reverse at 100-199: RF
         let rf = pair_record(R2 | Flags::MATE_REVERSE_COMPLEMENTED, 300, 100, -200);
         assert_eq!(pair_orientation(&rf).unwrap(), PairOrientation::RF);
+
+        // Both 5' ends at the same position: FR (real case: 145M with TLEN -1)
+        let same_5p = pair_record(R2 | Flags::REVERSE_COMPLEMENTED, 93470443, 93470542, -1);
+        assert_eq!(pair_orientation(&same_5p).unwrap(), PairOrientation::FR);
+
+        // Forward read with negative TLEN: RF
+        let rf_tlen = pair_record(
+            R2 | Flags::MATE_REVERSE_COMPLEMENTED,
+            178953621,
+            178953534,
+            -1,
+        );
+        assert_eq!(pair_orientation(&rf_tlen).unwrap(), PairOrientation::RF);
 
         // Same strand: TANDEM
         let tandem = pair_record(R2, 100, 300, 300);
