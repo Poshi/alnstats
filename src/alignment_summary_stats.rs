@@ -173,6 +173,10 @@ struct AsmCategory {
     chimeras: u64,
     chimeras_denominator: u64,
     adapter_reads: u64,
+    /// Stored bases of all the PF reads (denominator of the clipping fractions).
+    pf_bases: u64,
+    /// Aligned query bases (`M`, `I`, `=`, `X`) of the PF aligned reads.
+    pf_aligned_query_bases: u64,
     soft_clipped_bases: u64,
     hard_clipped_bases: u64,
     reads_with_3prime_softclip: u64,
@@ -192,10 +196,7 @@ impl AsmCategory {
     ) -> Result<(), AppError> {
         let bases: Vec<u8> = record.sequence().iter().collect();
 
-        // Supplementary alignments only contribute to the base level metrics
-        if !flags.is_supplementary() {
-            self.collect_read_data(record, flags, header, &bases, max_insert_size)?;
-        }
+        self.collect_read_data(record, flags, header, &bases, max_insert_size)?;
         self.collect_quality_data(record, flags, &bases, reference)?;
 
         Ok(())
@@ -217,6 +218,7 @@ impl AsmCategory {
         }
 
         self.pf_reads += 1;
+        self.pf_bases += bases.len() as u64;
         if int_tag(record, Tag::new(b'X', b'N')) == Some(1) {
             self.pf_noise_reads += 1;
         }
@@ -261,6 +263,7 @@ impl AsmCategory {
         }
 
         let cigar = record.cigar();
+        self.pf_aligned_query_bases += u64::from(cigar.query_alignment_length());
         self.soft_clipped_bases += u64::from(cigar.total_of(Kind::SoftClip));
         self.hard_clipped_bases += u64::from(cigar.total_of(Kind::HardClip));
         let three_prime = cigar.three_prime_soft_clip(flags.is_reverse_complemented());
@@ -292,7 +295,7 @@ impl AsmCategory {
         }
 
         let hq = mapping_quality(record)? >= MAPPING_QUALITY_THRESHOLD;
-        if hq && !flags.is_supplementary() {
+        if hq {
             self.pf_hq_aligned_reads += 1;
         }
 
@@ -410,7 +413,8 @@ impl AsmCategory {
             mad_read_length: reads.median_absolute_deviation(),
             min_read_length: reads.min().unwrap_or(0),
             max_read_length: reads.max().unwrap_or(0),
-            mean_aligned_read_length: ratio(self.pf_aligned_bases, self.pf_reads_aligned),
+            // Unaligned PF reads count as zero length (as Picard computes it)
+            mean_aligned_read_length: ratio(self.pf_aligned_query_bases, self.pf_reads),
             reads_aligned_in_pairs: self.reads_aligned_in_pairs,
             pct_reads_aligned_in_pairs: ratio(self.reads_aligned_in_pairs, self.pf_reads_aligned),
             pf_reads_improper_pairs: self.pf_reads_improper_pairs,
@@ -419,8 +423,9 @@ impl AsmCategory {
             strand_balance: ratio(self.positive_strand_reads, self.pf_reads_aligned),
             pct_chimeras: ratio(self.chimeras, self.chimeras_denominator),
             pct_adapter: ratio(self.adapter_reads, self.pf_reads),
-            pct_softclip: ratio(self.soft_clipped_bases, self.pf_aligned_bases),
-            pct_hardclip: ratio(self.hard_clipped_bases, self.pf_aligned_bases),
+            // Picard divides by all the PF bases, not by PF_ALIGNED_BASES as its documentation says
+            pct_softclip: ratio(self.soft_clipped_bases, self.pf_bases),
+            pct_hardclip: ratio(self.hard_clipped_bases, self.pf_bases),
             avg_pos_3prime_softclip_length: ratio(
                 self.bases_3prime_softclip,
                 self.reads_with_3prime_softclip,
@@ -450,6 +455,8 @@ impl AddAssign<&Self> for AsmCategory {
         self.chimeras += rhs.chimeras;
         self.chimeras_denominator += rhs.chimeras_denominator;
         self.adapter_reads += rhs.adapter_reads;
+        self.pf_bases += rhs.pf_bases;
+        self.pf_aligned_query_bases += rhs.pf_aligned_query_bases;
         self.soft_clipped_bases += rhs.soft_clipped_bases;
         self.hard_clipped_bases += rhs.hard_clipped_bases;
         self.reads_with_3prime_softclip += rhs.reads_with_3prime_softclip;
@@ -550,7 +557,8 @@ impl Statistic for AlignmentSummaryStats {
     fn add_record(&mut self, record: &dyn Record) -> Result<(), AppError> {
         let flags = record.flags()?;
 
-        if flags.is_secondary() {
+        // Only primary alignments are considered (as Picard 3.5 does)
+        if flags.is_secondary() || flags.is_supplementary() {
             return Ok(());
         }
 
@@ -768,17 +776,18 @@ mod tests {
         assert_eq!(pair.total_reads, 2);
         assert_eq!(pair.pf_aligned_bases, 16);
 
-        // Unpaired: 1 aligned, 1 QC fail, 1 unmapped, 1 supplementary (bases only)
+        // Unpaired: 1 aligned, 1 QC fail, 1 unmapped (supplementary ignored)
         let unpaired = row(&rows, "UNPAIRED");
         assert_eq!(unpaired.total_reads, 3);
         assert_eq!(unpaired.pf_reads, 2);
         assert_eq!(unpaired.pf_reads_aligned, 1);
         assert_eq!(unpaired.pf_hq_aligned_reads, 1);
-        assert_eq!(unpaired.pf_aligned_bases, 16);
-        assert_eq!(unpaired.pf_hq_aligned_bases, 16);
+        assert_eq!(unpaired.pf_aligned_bases, 8);
+        assert_eq!(unpaired.pf_hq_aligned_bases, 8);
         assert_eq!(unpaired.pct_pf_reads, 2.0 / 3.0);
         assert_eq!(unpaired.mean_read_length, 8.0);
-        assert_eq!(unpaired.mean_aligned_read_length, 16.0);
+        // 8 aligned bases over 2 PF reads (the unmapped one counts as 0)
+        assert_eq!(unpaired.mean_aligned_read_length, 4.0);
         assert_eq!(unpaired.strand_balance, 1.0);
     }
 
@@ -843,7 +852,7 @@ mod tests {
         assert_eq!(unpaired.pf_aligned_bases, 6);
         assert_eq!(unpaired.pf_mismatch_rate, Some(1.0 / 6.0));
         assert_eq!(unpaired.pf_indel_rate, 2.0 / 6.0);
-        assert_eq!(unpaired.pct_softclip, 2.0 / 6.0);
+        assert_eq!(unpaired.pct_softclip, 2.0 / 10.0);
         // Forward read clipped at the 5' end only
         assert_eq!(unpaired.avg_pos_3prime_softclip_length, 0.0);
     }
@@ -996,7 +1005,86 @@ mod tests {
         let rows = stats.rows();
         let unpaired = row(&rows, "UNPAIRED");
         assert_eq!(unpaired.avg_pos_3prime_softclip_length, 3.0);
-        assert_eq!(unpaired.pct_softclip, 6.0 / 10.0);
+        assert_eq!(unpaired.pct_softclip, 6.0 / 16.0);
+    }
+
+    /// Cases checked against Picard 3.5 output.
+    #[test]
+    fn test_clipping_and_aligned_length_match_picard() {
+        // A: 5S10M + unmapped read of 15 bases
+        let mut a = AlignmentSummaryStats::new(&ctx(false), 100_000);
+        a.add_record(
+            &Rec {
+                seq: b"ACGTACGTACGTACG",
+                cigar: "5S10M",
+                ..Default::default()
+            }
+            .build(),
+        )
+        .unwrap();
+        a.add_record(
+            &Rec {
+                flags: Flags::UNMAPPED,
+                seq: b"ACGTACGTACGTACG",
+                ..Default::default()
+            }
+            .build(),
+        )
+        .unwrap();
+        let rows = a.rows();
+        let r = row(&rows, "UNPAIRED");
+        assert_eq!(r.pf_aligned_bases, 10);
+        assert_eq!(r.mean_aligned_read_length, 5.0);
+        assert_eq!(r.pct_softclip, 5.0 / 30.0);
+        assert_eq!(r.avg_pos_3prime_softclip_length, 0.0);
+
+        // B: 5H10M2I3M (15 stored bases)
+        let mut b = AlignmentSummaryStats::new(&ctx(false), 100_000);
+        b.add_record(
+            &Rec {
+                seq: b"ACGTACGTACGGGTA",
+                cigar: "5H10M2I3M",
+                ..Default::default()
+            }
+            .build(),
+        )
+        .unwrap();
+        let rows = b.rows();
+        let r = row(&rows, "UNPAIRED");
+        assert_eq!(r.pf_aligned_bases, 13);
+        assert_eq!(r.mean_read_length, 15.0);
+        assert_eq!(r.mean_aligned_read_length, 15.0);
+        assert_eq!(r.pct_softclip, 0.0);
+        assert_eq!(r.pct_hardclip, 5.0 / 15.0);
+
+        // C: 10M5S + QC failed 15M
+        let mut c = AlignmentSummaryStats::new(&ctx(false), 100_000);
+        c.add_record(
+            &Rec {
+                seq: b"ACGTACGTACGTACG",
+                cigar: "10M5S",
+                ..Default::default()
+            }
+            .build(),
+        )
+        .unwrap();
+        c.add_record(
+            &Rec {
+                flags: Flags::QC_FAIL,
+                seq: b"ACGTACGTACGTACG",
+                cigar: "15M",
+                ..Default::default()
+            }
+            .build(),
+        )
+        .unwrap();
+        let rows = c.rows();
+        let r = row(&rows, "UNPAIRED");
+        assert_eq!(r.total_reads, 2);
+        assert_eq!(r.pf_aligned_bases, 10);
+        assert_eq!(r.mean_aligned_read_length, 10.0);
+        assert_eq!(r.pct_softclip, 5.0 / 15.0);
+        assert_eq!(r.avg_pos_3prime_softclip_length, 5.0);
     }
 
     #[test]
