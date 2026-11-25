@@ -1,9 +1,9 @@
 use crate::bam_processor::{AggregationKey, StatsPerKey};
 use crate::cli::Args;
-use crate::constants::StatisticKind;
 use crate::error::AppError;
 use log::trace;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufWriter;
 
@@ -43,25 +43,23 @@ fn insert_value(
 pub fn write_results(stats_per_aggregate_key: &StatsPerKey, args: &Args) -> Result<(), AppError> {
     trace!("Generating JSON output...");
 
-    let mut yield_results = serde_json::Map::new();
-    let mut duplicate_results = serde_json::Map::new();
+    // Every requested output file gets written, even if no statistics ended up in it
+    let mut results: HashMap<&str, serde_json::Map<String, Value>> = args
+        .output_files()
+        .map(|filename| (filename.as_str(), serde_json::Map::new()))
+        .collect();
 
     for (key, stats_collector) in stats_per_aggregate_key {
         for stat in stats_collector.stats.values() {
-            let destination = match stat.kind() {
-                StatisticKind::YieldPE | StatisticKind::YieldSE => &mut yield_results,
-                StatisticKind::Duplicate => &mut duplicate_results,
-            };
-            insert_value(destination, key, stat.as_json()?);
+            if let Some(filename) = args.output_for(&stat.kind()) {
+                let destination = results.entry(filename.as_str()).or_default();
+                insert_value(destination, key, stat.as_json()?);
+            }
         }
     }
 
-    if let Some(filename) = &args.yield_out {
-        write_output(filename, &yield_results)?;
-    }
-
-    if let Some(filename) = &args.metrics {
-        write_output(filename, &duplicate_results)?;
+    for (filename, data) in &results {
+        write_output(filename, data)?;
     }
 
     Ok(())

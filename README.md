@@ -6,6 +6,7 @@
 
 - **Yield Statistics**: Computes read counts, total bases, and clipped yield for both single-end (SE) and paired-end (PE) data.
 - **Duplicate Statistics**: Provides detailed metrics on duplication rates, optical duplicates, and estimated library size.
+- **Base Distribution by Cycle**: Per-cycle base composition, equivalent to Picard's CollectBaseDistributionByCycle.
 - **Aggregation**: Supports aggregating statistics at the Sample or Library level, based on the Read Group information in the alignment header.
 - **Format Support**: Handles BAM, SAM, and CRAM files (CRAM requires a FASTA reference).
 - **Performance**: Real-time progress updates including processing speed and interval duration.
@@ -24,6 +25,7 @@ alnstats [OPTIONS] --input <INPUT>
 | **FASTA** | `-f` | `--fasta` | The reference FASTA file. Required for decoding CRAM files. |
 | **Metrics** | `-m` | `--metrics` | Output file path for duplicate metrics (JSON format). |
 | **Yield** | `-y` | `--yield` | Output file path for aggregate yield results (JSON format). |
+| **Base distribution** | | `--base-distribution` | Output file path for base distribution by cycle metrics (JSON format). |
 | **Tags** | `-d` | `--duplicate-type-tag` | Tag names used for marking duplicate types (default: `dt`). Can be specified multiple times. |
 | **Aggregation** | `-a` | `--aggregation` | Level of data aggregation: `sample` or `library` (default: `library`). |
 | **Verbosity** | `-v` | `--verbose` | Increase logging verbosity (can be used multiple times). |
@@ -32,7 +34,7 @@ alnstats [OPTIONS] --input <INPUT>
 
 ## Output Files
 
-`alnstats` generates two main types of output in JSON format, depending on the options provided.
+`alnstats` generates several types of output in JSON format, depending on the options provided.
 
 ### Duplicate Metrics (`--metrics`)
 
@@ -68,6 +70,16 @@ For paired-end data, metrics are provided for both `first_end` and `second_end`:
 #### Single-End (SE) Yield
 
 For single-end data, the same fields (`n_reads`, `max_length`, `clipped_yield`, `total_yield`) are provided at the root of the aggregation key.
+
+### Base Distribution by Cycle (`--base-distribution`)
+
+Equivalent to Picard's `CollectBaseDistributionByCycle`. For each aggregation key, a list of rows (one per cycle) is produced. Secondary and supplementary alignments are ignored. As in Picard, bases are counted as stored in the record, with the cycle order reversed for reads aligned to the negative strand. Second end cycles are numbered after the last first end cycle.
+
+| Field | Description |
+| :--- | :--- |
+| `READ_END` | `1` for first end (or unpaired) reads, `2` for second end reads. |
+| `CYCLE` | The sequencing cycle (1-based). |
+| `PCT_A`, `PCT_C`, `PCT_G`, `PCT_T`, `PCT_N` | Percentage of each base call in that cycle. |
 
 ## Requirements
 

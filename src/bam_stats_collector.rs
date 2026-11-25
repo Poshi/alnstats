@@ -5,6 +5,7 @@ use std::ops::AddAssign;
 
 use noodles::sam::alignment::Record;
 
+use crate::base_distribution_stats::BaseDistributionByCycleStats;
 use crate::cli::Args;
 use crate::duplicate_stats::DuplicateStats;
 use crate::statistic::Statistic;
@@ -29,6 +30,13 @@ impl BamStatsCollector {
             stats.insert(
                 TypeId::of::<PEYieldStats>(),
                 Box::new(PEYieldStats::default()),
+            );
+        }
+
+        if args.base_distribution.is_some() {
+            stats.insert(
+                TypeId::of::<BaseDistributionByCycleStats>(),
+                Box::new(BaseDistributionByCycleStats::default()),
             );
         }
 
@@ -87,6 +95,24 @@ mod tests {
         let collector = BamStatsCollector::new(&args);
         assert_eq!(collector.stats.len(), 1);
         assert!(collector.stats.contains_key(&TypeId::of::<PEYieldStats>()));
+    }
+
+    #[test]
+    fn test_new_with_base_distribution() {
+        let args = Args::parse_from(&[
+            "bamstats",
+            "-i",
+            "test.bam",
+            "--base-distribution",
+            "bd.json",
+        ]);
+        let collector = BamStatsCollector::new(&args);
+        assert_eq!(collector.stats.len(), 1);
+        assert!(
+            collector
+                .stats
+                .contains_key(&TypeId::of::<BaseDistributionByCycleStats>())
+        );
     }
 
     #[test]

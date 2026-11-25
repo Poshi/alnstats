@@ -2,7 +2,7 @@ use std::fmt;
 
 use clap::{Parser, ValueEnum};
 
-use crate::constants::DEFAULT_DUP_TAG;
+use crate::constants::{DEFAULT_DUP_TAG, StatisticKind};
 
 #[derive(Debug, Clone, ValueEnum, Default)]
 pub enum Aggregation {
@@ -44,6 +44,11 @@ pub struct Args {
     #[arg(short, long = "yield", value_name = "YIELD")]
     pub yield_out: Option<String>,
 
+    /// Output file for the base distribution by cycle metrics
+    /// (equivalent to Picard CollectBaseDistributionByCycle)
+    #[arg(long, value_name = "FILE")]
+    pub base_distribution: Option<String>,
+
     /// The tag names used for marking the duplicate type
     #[arg(short, long, default_values=&[DEFAULT_DUP_TAG])]
     pub duplicate_type_tag: Vec<String>,
@@ -55,4 +60,22 @@ pub struct Args {
     /// Be verbose
     #[command(flatten)]
     pub verbosity: clap_verbosity_flag::Verbosity,
+}
+
+impl Args {
+    /// Output file associated to a given kind of statistic, if requested.
+    pub fn output_for(&self, kind: &StatisticKind) -> Option<&String> {
+        match kind {
+            StatisticKind::YieldPE | StatisticKind::YieldSE => self.yield_out.as_ref(),
+            StatisticKind::Duplicate => self.metrics.as_ref(),
+            StatisticKind::BaseDistributionByCycle => self.base_distribution.as_ref(),
+        }
+    }
+
+    /// All the output files requested by the user.
+    pub fn output_files(&self) -> impl Iterator<Item = &String> {
+        [&self.yield_out, &self.metrics, &self.base_distribution]
+            .into_iter()
+            .flatten()
+    }
 }
