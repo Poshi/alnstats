@@ -86,8 +86,8 @@ pub struct Args {
     #[arg(short, long, default_value_t)]
     pub aggregation: Aggregation,
 
-    /// Number of threads: used to decompress BAM files (default: 2) and to
-    /// decode CRAM files (default: the available cores, up to 8)
+    /// Number of worker threads, used to process BAM records and to decode CRAM
+    /// containers (default: the available cores, up to 8)
     #[arg(short, long)]
     pub threads: Option<std::num::NonZeroUsize>,
 
@@ -123,8 +123,8 @@ impl Args {
 }
 
 impl Args {
-    /// Number of threads used to decode CRAM containers.
-    pub fn cram_threads(&self) -> std::num::NonZeroUsize {
+    /// Number of worker threads (CRAM decoding and record processing).
+    pub fn worker_threads(&self) -> std::num::NonZeroUsize {
         const DEFAULT_MAX_THREADS: usize = 8;
         self.threads.unwrap_or_else(|| {
             let cores = std::thread::available_parallelism().map_or(1, usize::from);
@@ -133,15 +133,16 @@ impl Args {
         })
     }
 
-    /// Number of BAM decompression threads to use.
+    /// Number of BAM decompression threads, given the number of worker threads.
     pub fn decompression_threads(&self) -> std::num::NonZeroUsize {
-        // With noodles-bgzf >= 0.50, more threads only add system time: the
-        // processing thread is the bottleneck
-        const DEFAULT_MAX_THREADS: usize = 2;
-        self.threads.unwrap_or_else(|| {
-            let cores = std::thread::available_parallelism().map_or(1, usize::from);
-            std::num::NonZeroUsize::new(cores.min(DEFAULT_MAX_THREADS))
-                .unwrap_or(std::num::NonZeroUsize::MIN)
-        })
+        let workers = self.worker_threads().get();
+        if workers == 1 {
+            return std::num::NonZeroUsize::MIN;
+        }
+        // Two decompression threads keep up with the thread reading the records
+        // (measured); more only add system time
+        const MAX_DECOMPRESSION_THREADS: usize = 2;
+        std::num::NonZeroUsize::new(workers.min(MAX_DECOMPRESSION_THREADS))
+            .unwrap_or(std::num::NonZeroUsize::MIN)
     }
 }

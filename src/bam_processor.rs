@@ -7,6 +7,7 @@ use crate::record_view::{Needs, RecordRef, RecordScratch, RecordView, TagValue};
 use crate::stats_context::{IndexedFasta, StatsContext};
 use log::{info, trace, warn};
 
+use noodles::bam;
 use noodles::cram;
 use noodles::fasta::Repository;
 use noodles::fasta::io::indexed_reader;
@@ -19,7 +20,7 @@ use noodles::sam::alignment::record::data::field::Tag;
 use noodles::sam::alignment::record::data::field::Value;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::Instant;
@@ -254,6 +255,118 @@ fn merge_stats(into: &mut StatsPerRG, from: StatsPerRG) {
     }
 }
 
+/// Number of BAM records sent to a worker at once.
+const BAM_BATCH_SIZE: usize = 1024;
+
+/// A batch of BAM records; the records are reused between batches.
+#[derive(Default)]
+struct BamBatch {
+    records: Vec<bam::Record>,
+    len: usize,
+}
+
+impl BamBatch {
+    /// Fill the batch from the reader; returns `false` at the end of the input.
+    fn fill<R: Read>(&mut self, reader: &mut bam::io::Reader<R>) -> io::Result<bool> {
+        self.len = 0;
+        while self.len < BAM_BATCH_SIZE {
+            if self.records.len() == self.len {
+                self.records.push(bam::Record::default());
+            }
+            if reader.read_record(&mut self.records[self.len])? == 0 {
+                return Ok(false);
+            }
+            self.len += 1;
+        }
+        Ok(true)
+    }
+}
+
+/// Process a BAM file reading the records in this thread and processing them,
+/// in batches, in `threads` worker threads.
+fn process_bam_records<R: Read>(
+    reader: &mut bam::io::Reader<R>,
+    threads: usize,
+    args: &Args,
+    ctx: &StatsContext,
+    progress: &mut Progress,
+) -> StatsPerRG {
+    let needs = BamStatsCollector::new(args, ctx).needs();
+
+    let (sender, receiver) = mpsc::sync_channel::<BamBatch>(threads * 2);
+    let receiver = Mutex::new(receiver);
+    // Processed batches come back to be filled again
+    let (recycle_sender, recycle_receiver) = mpsc::channel::<BamBatch>();
+
+    thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                let recycle_sender = recycle_sender.clone();
+                let receiver = &receiver;
+                scope.spawn(move || {
+                    let mut stats_per_rg: StatsPerRG = HashMap::new();
+                    let mut scratch = RecordScratch::default();
+
+                    loop {
+                        let batch = receiver.lock().expect("receiver lock poisoned").recv();
+                        let Ok(batch) = batch else {
+                            break;
+                        };
+
+                        for record in &batch.records[..batch.len] {
+                            match scratch.view(RecordRef::Bam(record), needs) {
+                                Ok(view) => {
+                                    process_single_record(&mut stats_per_rg, &view, args, ctx)
+                                }
+                                Err(e) => warn!("Error decoding record: {e}"),
+                            }
+                        }
+
+                        // The reader may be done already
+                        let _ = recycle_sender.send(batch);
+                    }
+
+                    stats_per_rg
+                })
+            })
+            .collect();
+        drop(recycle_sender);
+
+        loop {
+            let mut batch = recycle_receiver.try_recv().unwrap_or_default();
+            let more = match batch.fill(reader) {
+                Ok(more) => more,
+                Err(e) => {
+                    // As in the sequential path, a BAM read error stops the reading
+                    warn!(
+                        "Error reading record {}: {e}",
+                        progress.total_records + batch.len
+                    );
+                    false
+                }
+            };
+
+            progress.add(batch.len);
+            if batch.len > 0 && sender.send(batch).is_err() {
+                break;
+            }
+            if !more {
+                break;
+            }
+        }
+
+        // Closing the channel stops the workers once it is empty
+        drop(sender);
+
+        let mut stats_per_rg: StatsPerRG = HashMap::new();
+        for worker in workers {
+            let worker_stats = worker.join().expect("BAM worker thread panicked");
+            merge_stats(&mut stats_per_rg, worker_stats);
+        }
+        stats_per_rg
+    })
+}
+
 /// Process a CRAM file container by container, decoding them in `threads` threads.
 ///
 /// The repository used to decode the records caches every sequence it loads; it is
@@ -414,10 +527,10 @@ pub fn process_bam(aln_filename: &String, args: &Args) -> Result<(Header, StatsP
 
     // Traverse input file while filling in the stats
     trace!("Processing alignment records...");
+    let threads = args.worker_threads().get();
     let stats_per_rg = match &mut reader {
         AlignmentReader::Cram(cram_reader) => {
             let repository = repository.unwrap_or_default();
-            let threads = args.cram_threads().get();
             process_cram(
                 cram_reader,
                 &header,
@@ -427,6 +540,12 @@ pub fn process_bam(aln_filename: &String, args: &Args) -> Result<(Header, StatsP
                 &ctx,
                 &mut progress,
             )?
+        }
+        AlignmentReader::Bam(bam_reader) if threads > 1 => {
+            process_bam_records(bam_reader, threads, args, &ctx, &mut progress)
+        }
+        AlignmentReader::BamMultithreaded(bam_reader) if threads > 1 => {
+            process_bam_records(bam_reader, threads, args, &ctx, &mut progress)
         }
         _ => process_records(&mut reader, &header, args, &ctx, &mut progress),
     };
@@ -529,6 +648,18 @@ mod tests {
         // 39018 records, 3 of them supplementary
         assert_eq!(total_reads, 39015);
         assert_eq!(single, parallel);
+    }
+
+    #[test]
+    fn test_bam_results_do_not_depend_on_threads() {
+        // Same records as test.small.cram, in several batches
+        let single = run_all_stats("test_data/test.small.bam", "1");
+        let parallel = run_all_stats("test_data/test.small.bam", "4");
+
+        assert_eq!(single.len(), 5);
+        assert_eq!(single, parallel);
+        // And the same results as the CRAM version of the file
+        assert_eq!(single, run_all_stats("test_data/test.small.cram", "2"));
     }
 
     #[test]
