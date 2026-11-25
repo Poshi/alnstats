@@ -33,6 +33,7 @@ pub enum StatisticKind {
     YieldSE,
     Duplicate,
     BaseDistributionByCycle,
+    InsertSize,
 }
 
 /// Frequency of user updates

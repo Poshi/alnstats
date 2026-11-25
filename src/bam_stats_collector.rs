@@ -8,6 +8,7 @@ use noodles::sam::alignment::Record;
 use crate::base_distribution_stats::BaseDistributionByCycleStats;
 use crate::cli::Args;
 use crate::duplicate_stats::DuplicateStats;
+use crate::insert_size_stats::{InsertSizeParams, InsertSizeStats};
 use crate::statistic::Statistic;
 use crate::yield_stats::PEYieldStats;
 
@@ -37,6 +38,17 @@ impl BamStatsCollector {
             stats.insert(
                 TypeId::of::<BaseDistributionByCycleStats>(),
                 Box::new(BaseDistributionByCycleStats::default()),
+            );
+        }
+
+        if args.insert_size.is_some() {
+            stats.insert(
+                TypeId::of::<InsertSizeStats>(),
+                Box::new(InsertSizeStats::new(InsertSizeParams {
+                    deviations: args.insert_size_deviations,
+                    minimum_pct: args.insert_size_min_pct,
+                    include_duplicates: args.include_duplicates,
+                })),
             );
         }
 
@@ -112,6 +124,18 @@ mod tests {
             collector
                 .stats
                 .contains_key(&TypeId::of::<BaseDistributionByCycleStats>())
+        );
+    }
+
+    #[test]
+    fn test_new_with_insert_size() {
+        let args = Args::parse_from(&["bamstats", "-i", "test.bam", "--insert-size", "is.json"]);
+        let collector = BamStatsCollector::new(&args);
+        assert_eq!(collector.stats.len(), 1);
+        assert!(
+            collector
+                .stats
+                .contains_key(&TypeId::of::<InsertSizeStats>())
         );
     }
 

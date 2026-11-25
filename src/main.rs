@@ -6,6 +6,8 @@ mod cli;
 mod constants;
 mod duplicate_stats;
 mod error;
+mod histogram;
+mod insert_size_stats;
 mod math;
 mod statistic;
 mod writer;

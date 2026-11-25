@@ -7,6 +7,7 @@
 - **Yield Statistics**: Computes read counts, total bases, and clipped yield for both single-end (SE) and paired-end (PE) data.
 - **Duplicate Statistics**: Provides detailed metrics on duplication rates, optical duplicates, and estimated library size.
 - **Base Distribution by Cycle**: Per-cycle base composition, equivalent to Picard's CollectBaseDistributionByCycle.
+- **Insert Size Metrics**: Insert size distribution per pair orientation, equivalent to Picard's CollectInsertSizeMetrics.
 - **Aggregation**: Supports aggregating statistics at the Sample or Library level, based on the Read Group information in the alignment header.
 - **Format Support**: Handles BAM, SAM, and CRAM files (CRAM requires a FASTA reference).
 - **Performance**: Real-time progress updates including processing speed and interval duration.
@@ -26,6 +27,10 @@ alnstats [OPTIONS] --input <INPUT>
 | **Metrics** | `-m` | `--metrics` | Output file path for duplicate metrics (JSON format). |
 | **Yield** | `-y` | `--yield` | Output file path for aggregate yield results (JSON format). |
 | **Base distribution** | | `--base-distribution` | Output file path for base distribution by cycle metrics (JSON format). |
+| **Insert size** | | `--insert-size` | Output file path for insert size metrics (JSON format). |
+| | | `--insert-size-deviations` | Histogram trimming for mean/SD, in MADs around the median (default: `10.0`). |
+| | | `--insert-size-min-pct` | Minimum fraction of pairs needed to report an orientation (default: `0.05`). |
+| | | `--include-duplicates` | Include duplicate reads in the insert size metrics. |
 | **Tags** | `-d` | `--duplicate-type-tag` | Tag names used for marking duplicate types (default: `dt`). Can be specified multiple times. |
 | **Aggregation** | `-a` | `--aggregation` | Level of data aggregation: `sample` or `library` (default: `library`). |
 | **Verbosity** | `-v` | `--verbose` | Increase logging verbosity (can be used multiple times). |
@@ -80,6 +85,26 @@ Equivalent to Picard's `CollectBaseDistributionByCycle`. For each aggregation ke
 | `READ_END` | `1` for first end (or unpaired) reads, `2` for second end reads. |
 | `CYCLE` | The sequencing cycle (1-based). |
 | `PCT_A`, `PCT_C`, `PCT_G`, `PCT_T`, `PCT_N` | Percentage of each base call in that cycle. |
+
+### Insert Size Metrics (`--insert-size`)
+
+Equivalent to Picard's `CollectInsertSizeMetrics`. Only the second read of each pair is used, and only when both reads are mapped, the record is primary, it is not a duplicate (unless `--include-duplicates`) and its template length is non-zero. The insert size is the absolute template length (`TLEN`).
+
+For each aggregation key the output contains:
+
+- `METRICS`: one entry per pair orientation (`FR`, `RF`, `TANDEM`) holding at least `--insert-size-min-pct` of the pairs.
+- `HISTOGRAM`: per reported orientation, a list of `[insert_size, count]` pairs, trimmed at `median + deviations * MAD` as Picard does.
+
+| Field | Description |
+| :--- | :--- |
+| `MEDIAN_INSERT_SIZE` | Median insert size. |
+| `MODE_INSERT_SIZE` | Most frequent insert size. |
+| `MEDIAN_ABSOLUTE_DEVIATION` | Median absolute deviation of the insert size distribution. |
+| `MIN_INSERT_SIZE`, `MAX_INSERT_SIZE` | Smallest and largest insert size. |
+| `MEAN_INSERT_SIZE`, `STANDARD_DEVIATION` | Mean and standard deviation, computed on the trimmed histogram. |
+| `READ_PAIRS` | Number of pairs in this orientation. |
+| `PAIR_ORIENTATION` | `FR`, `RF` or `TANDEM`. |
+| `WIDTH_OF_X_PERCENT` | Width of the window centered on the median holding X% of the pairs (X = 10, 20, ..., 90, 95, 99). |
 
 ## Requirements
 

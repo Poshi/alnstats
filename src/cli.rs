@@ -49,6 +49,25 @@ pub struct Args {
     #[arg(long, value_name = "FILE")]
     pub base_distribution: Option<String>,
 
+    /// Output file for the insert size metrics
+    /// (equivalent to Picard CollectInsertSizeMetrics)
+    #[arg(long, value_name = "FILE")]
+    pub insert_size: Option<String>,
+
+    /// Insert size metrics: number of median absolute deviations around the median
+    /// used to trim the histogram before computing mean and standard deviation
+    #[arg(long, default_value_t = 10.0)]
+    pub insert_size_deviations: f64,
+
+    /// Insert size metrics: minimum fraction of read pairs required to report
+    /// a pair orientation
+    #[arg(long, default_value_t = 0.05)]
+    pub insert_size_min_pct: f64,
+
+    /// Insert size metrics: include reads marked as duplicates
+    #[arg(long)]
+    pub include_duplicates: bool,
+
     /// The tag names used for marking the duplicate type
     #[arg(short, long, default_values=&[DEFAULT_DUP_TAG])]
     pub duplicate_type_tag: Vec<String>,
@@ -69,13 +88,19 @@ impl Args {
             StatisticKind::YieldPE | StatisticKind::YieldSE => self.yield_out.as_ref(),
             StatisticKind::Duplicate => self.metrics.as_ref(),
             StatisticKind::BaseDistributionByCycle => self.base_distribution.as_ref(),
+            StatisticKind::InsertSize => self.insert_size.as_ref(),
         }
     }
 
     /// All the output files requested by the user.
     pub fn output_files(&self) -> impl Iterator<Item = &String> {
-        [&self.yield_out, &self.metrics, &self.base_distribution]
-            .into_iter()
-            .flatten()
+        [
+            &self.yield_out,
+            &self.metrics,
+            &self.base_distribution,
+            &self.insert_size,
+        ]
+        .into_iter()
+        .flatten()
     }
 }
