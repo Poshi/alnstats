@@ -106,6 +106,11 @@ pub fn process_bam(aln_filename: &String, args: &Args) -> Result<(Header, StatsP
     trace!("Reading alignment header...");
     let header = reader.read_header()?;
 
+    // The repository caches every sequence it loads (the whole genome for a CRAM
+    // file), so it is emptied each time the input moves to another reference sequence
+    let repository_to_clear = repository.clone();
+    let mut current_reference_id = None;
+
     // Statistics comparing against the reference get their own handle to it
     let ctx = StatsContext::new(Arc::new(header.clone()), repository);
 
@@ -129,7 +134,20 @@ pub fn process_bam(aln_filename: &String, args: &Args) -> Result<(Header, StatsP
     trace!("Processing alignment records...");
     for (i, rec) in reader.records(&header).enumerate() {
         match rec {
-            Ok(record) => process_single_record(&mut stats_per_rg, &record, args, &ctx),
+            Ok(record) => {
+                if let Some(repository) = &repository_to_clear {
+                    let reference_id = record
+                        .reference_sequence_id(&header)
+                        .transpose()
+                        .ok()
+                        .flatten();
+                    if reference_id.is_some() && reference_id != current_reference_id {
+                        repository.clear();
+                        current_reference_id = reference_id;
+                    }
+                }
+                process_single_record(&mut stats_per_rg, &record, args, &ctx)
+            }
             Err(e) => warn!("Error reading record {i}: {e}"),
         }
 
