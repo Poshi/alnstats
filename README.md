@@ -35,7 +35,7 @@ alnstats [OPTIONS] --input <INPUT>
 | **Alignment summary** | | `--alignment-summary` | Output file path for alignment summary metrics (JSON format). |
 | | | `--max-insert-size` | Pairs with a larger insert size are considered chimeric (default: `100000`). |
 | **Tags** | `-d` | `--duplicate-type-tag` | Tag names used for marking duplicate types (default: `dt`). Can be specified multiple times. |
-| **Threads** | `-t` | `--threads` | Number of threads used to decompress BAM input (default: the available cores, up to 4). |
+| **Threads** | `-t` | `--threads` | Number of threads used to decompress BAM input (default: 2). |
 | **Aggregation** | `-a` | `--aggregation` | Level of data aggregation: `sample` or `library` (default: `library`). |
 | **Verbosity** | `-v` | `--verbose` | Increase logging verbosity (can be used multiple times). |
 | **Help** | `-h` | `--help` | Print help information. |
@@ -144,7 +144,7 @@ Only `PF_HQ_MEDIAN_MISMATCHES`, `PF_MISMATCH_RATE` and `PF_HQ_ERROR_RATE` requir
 
 ## Requirements
 
-- Rust 1.89.0 or newer.
+- Rust 1.91.0 or newer.
 - For CRAM processing, the corresponding reference FASTA file must be available.
 
 ## Installation

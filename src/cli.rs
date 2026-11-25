@@ -87,7 +87,7 @@ pub struct Args {
     pub aggregation: Aggregation,
 
     /// Number of threads used to decompress BAM files
-    /// (default: the available cores, up to 4)
+    /// (default: 2, or 1 on single core machines)
     #[arg(short, long)]
     pub threads: Option<std::num::NonZeroUsize>,
 
@@ -125,7 +125,9 @@ impl Args {
 impl Args {
     /// Number of BAM decompression threads to use.
     pub fn decompression_threads(&self) -> std::num::NonZeroUsize {
-        const DEFAULT_MAX_THREADS: usize = 4;
+        // With noodles-bgzf >= 0.50, more threads only add system time: the
+        // processing thread is the bottleneck
+        const DEFAULT_MAX_THREADS: usize = 2;
         self.threads.unwrap_or_else(|| {
             let cores = std::thread::available_parallelism().map_or(1, usize::from);
             std::num::NonZeroUsize::new(cores.min(DEFAULT_MAX_THREADS))
