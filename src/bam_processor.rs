@@ -68,7 +68,7 @@ fn get_rg_tag(record: &dyn Record) -> Option<String> {
     with_rg_tag(record, |rg| rg.map(str::to_string))
 }
 
-fn get_rg_info<'a>(rg_map: Option<&'a HashMap<String, String>>, tag: &str) -> String {
+fn get_rg_info(rg_map: Option<&HashMap<String, String>>, tag: &str) -> String {
     rg_map
         .and_then(|rg| rg.get(tag))
         .cloned()
@@ -590,6 +590,7 @@ mod tests {
     use super::*;
     use crate::cli::Args;
     use crate::constants::DEFAULT_DUP_TAG;
+    use crate::duplicate_stats::DuplicateCounts;
     use crate::duplicate_stats::DuplicateStats;
     use clap::Parser;
     use noodles::sam::alignment::RecordBuf;
@@ -675,13 +676,10 @@ mod tests {
                 TypeId::of::<DuplicateStats>(),
                 Box::new(DuplicateStats::for_test(
                     HashSet::from_iter(vec![DEFAULT_DUP_TAG.as_bytes().try_into().unwrap()]),
-                    unpaired,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
+                    DuplicateCounts {
+                        unpaired_reads_examined: unpaired,
+                        ..Default::default()
+                    },
                 )),
             );
             collector
@@ -750,7 +748,7 @@ mod tests {
 
     #[test]
     fn test_aggregate_stats_by_sample() {
-        let args = Args::parse_from(&[
+        let args = Args::parse_from([
             "bamstats",
             "-i",
             "test.bam",
@@ -764,13 +762,10 @@ mod tests {
         let mut collector1 = BamStatsCollector::new(&args, &StatsContext::default());
         let dup_stats1 = DuplicateStats::for_test(
             HashSet::from_iter(vec![DEFAULT_DUP_TAG.as_bytes().try_into().unwrap()]),
-            10,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
+            DuplicateCounts {
+                unpaired_reads_examined: 10,
+                ..Default::default()
+            },
         );
         collector1
             .stats
@@ -780,13 +775,10 @@ mod tests {
         let mut collector2 = BamStatsCollector::new(&args, &StatsContext::default());
         let dup_stats2 = DuplicateStats::for_test(
             HashSet::from_iter(vec![DEFAULT_DUP_TAG.as_bytes().try_into().unwrap()]),
-            20,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
+            DuplicateCounts {
+                unpaired_reads_examined: 20,
+                ..Default::default()
+            },
         );
         collector2
             .stats
@@ -823,7 +815,7 @@ mod tests {
 
     #[test]
     fn test_aggregate_stats_by_library() {
-        let args = Args::parse_from(&[
+        let args = Args::parse_from([
             "bamstats",
             "-i",
             "test.bam",
@@ -837,13 +829,10 @@ mod tests {
         let mut collector1 = BamStatsCollector::new(&args, &StatsContext::default());
         let dup_stats1 = DuplicateStats::for_test(
             HashSet::from_iter(vec![DEFAULT_DUP_TAG.as_bytes().try_into().unwrap()]),
-            10,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
+            DuplicateCounts {
+                unpaired_reads_examined: 10,
+                ..Default::default()
+            },
         );
         collector1
             .stats
@@ -853,13 +842,10 @@ mod tests {
         let mut collector2 = BamStatsCollector::new(&args, &StatsContext::default());
         let dup_stats2 = DuplicateStats::for_test(
             HashSet::from_iter(vec![DEFAULT_DUP_TAG.as_bytes().try_into().unwrap()]),
-            20,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
+            DuplicateCounts {
+                unpaired_reads_examined: 20,
+                ..Default::default()
+            },
         );
         collector2
             .stats
@@ -898,7 +884,7 @@ mod tests {
 
     #[test]
     fn test_aggregate_stats_by_library_different_libraries() {
-        let args = Args::parse_from(&[
+        let args = Args::parse_from([
             "bamstats",
             "-i",
             "test.bam",
@@ -912,13 +898,10 @@ mod tests {
         let mut collector1 = BamStatsCollector::new(&args, &StatsContext::default());
         let dup_stats1 = DuplicateStats::for_test(
             HashSet::from_iter(vec![DEFAULT_DUP_TAG.as_bytes().try_into().unwrap()]),
-            10,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
+            DuplicateCounts {
+                unpaired_reads_examined: 10,
+                ..Default::default()
+            },
         );
         collector1
             .stats
@@ -928,13 +911,10 @@ mod tests {
         let mut collector2 = BamStatsCollector::new(&args, &StatsContext::default());
         let dup_stats2 = DuplicateStats::for_test(
             HashSet::from_iter(vec![DEFAULT_DUP_TAG.as_bytes().try_into().unwrap()]),
-            20,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
+            DuplicateCounts {
+                unpaired_reads_examined: 20,
+                ..Default::default()
+            },
         );
         collector2
             .stats

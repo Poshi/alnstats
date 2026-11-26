@@ -241,27 +241,32 @@ impl From<&DuplicateStats> for DuplicateStatsJson {
     }
 }
 
+/// Counters of a [`DuplicateStats`] built for tests (pair counters count reads,
+/// as the private fields do).
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct DuplicateCounts {
+    pub unpaired_reads_examined: u64,
+    pub pvt_read_pairs_examined: u64,
+    pub secondary_or_supplementary_rds: u64,
+    pub unmapped_reads: u64,
+    pub unpaired_read_duplicates: u64,
+    pub pvt_read_pair_duplicates: u64,
+    pub pvt_read_pair_optical_duplicates: u64,
+}
+
 #[cfg(test)]
 impl DuplicateStats {
-    pub(crate) fn for_test(
-        duplicate_type_tags: HashSet<[u8; 2]>,
-        unpaired_reads_examined: u64,
-        pvt_read_pairs_examined: u64,
-        secondary_or_supplementary_rds: u64,
-        unmapped_reads: u64,
-        unpaired_read_duplicates: u64,
-        pvt_read_pair_duplicates: u64,
-        pvt_read_pair_optical_duplicates: u64,
-    ) -> Self {
+    pub(crate) fn for_test(duplicate_type_tags: HashSet<[u8; 2]>, counts: DuplicateCounts) -> Self {
         Self {
             duplicate_type_tags,
-            unpaired_reads_examined,
-            pvt_read_pairs_examined,
-            secondary_or_supplementary_rds,
-            unmapped_reads,
-            unpaired_read_duplicates,
-            pvt_read_pair_duplicates,
-            pvt_read_pair_optical_duplicates,
+            unpaired_reads_examined: counts.unpaired_reads_examined,
+            pvt_read_pairs_examined: counts.pvt_read_pairs_examined,
+            secondary_or_supplementary_rds: counts.secondary_or_supplementary_rds,
+            unmapped_reads: counts.unmapped_reads,
+            unpaired_read_duplicates: counts.unpaired_read_duplicates,
+            pvt_read_pair_duplicates: counts.pvt_read_pair_duplicates,
+            pvt_read_pair_optical_duplicates: counts.pvt_read_pair_optical_duplicates,
         }
     }
 
@@ -323,11 +328,31 @@ mod tests {
 
     #[test]
     fn test_duplicatestats_add_assign() {
-        let mut stats1 =
-            DuplicateStats::for_test(HashSet::from_iter(vec![*b"XT"]), 10, 100, 5, 2, 1, 10, 3);
+        let mut stats1 = DuplicateStats::for_test(
+            HashSet::from_iter(vec![*b"XT"]),
+            DuplicateCounts {
+                unpaired_reads_examined: 10,
+                pvt_read_pairs_examined: 100,
+                secondary_or_supplementary_rds: 5,
+                unmapped_reads: 2,
+                unpaired_read_duplicates: 1,
+                pvt_read_pair_duplicates: 10,
+                pvt_read_pair_optical_duplicates: 3,
+            },
+        );
 
-        let stats2 =
-            DuplicateStats::for_test(HashSet::from_iter(vec![*b"XT"]), 20, 200, 10, 4, 2, 20, 6);
+        let stats2 = DuplicateStats::for_test(
+            HashSet::from_iter(vec![*b"XT"]),
+            DuplicateCounts {
+                unpaired_reads_examined: 20,
+                pvt_read_pairs_examined: 200,
+                secondary_or_supplementary_rds: 10,
+                unmapped_reads: 4,
+                unpaired_read_duplicates: 2,
+                pvt_read_pair_duplicates: 20,
+                pvt_read_pair_optical_duplicates: 6,
+            },
+        );
 
         stats1 += &stats2;
 
@@ -359,7 +384,7 @@ mod tests {
     #[test]
     fn test_new_custom_tag() {
         let custom_tag = String::from("XT");
-        let stats = DuplicateStats::new(&[custom_tag.clone()]);
+        let stats = DuplicateStats::new(std::slice::from_ref(&custom_tag));
 
         assert!(
             stats
@@ -381,22 +406,28 @@ mod tests {
 
     #[test]
     fn test_read_pairs_examined() {
-        let mut stats = DuplicateStats::default();
-        stats.pvt_read_pairs_examined = 100;
+        let stats = DuplicateStats {
+            pvt_read_pairs_examined: 100,
+            ..Default::default()
+        };
         assert_eq!(stats.read_pairs_examined(), 50);
     }
 
     #[test]
     fn test_read_pair_duplicates() {
-        let mut stats = DuplicateStats::default();
-        stats.pvt_read_pair_duplicates = 50;
+        let stats = DuplicateStats {
+            pvt_read_pair_duplicates: 50,
+            ..Default::default()
+        };
         assert_eq!(stats.read_pair_duplicates(), 25);
     }
 
     #[test]
     fn test_read_pair_optical_duplicates() {
-        let mut stats = DuplicateStats::default();
-        stats.pvt_read_pair_optical_duplicates = 10;
+        let stats = DuplicateStats {
+            pvt_read_pair_optical_duplicates: 10,
+            ..Default::default()
+        };
         assert_eq!(stats.read_pair_optical_duplicates(), 5);
     }
 
@@ -410,13 +441,9 @@ mod tests {
     fn test_percent_duplication_valid_cases() {
         let stats = DuplicateStats::for_test(
             HashSet::new(),
-            10,
-            20, // 10 pairs
-            0,
-            0,
-            5,
-            4, // 2 pairs
-            0,
+            DuplicateCounts { unpaired_reads_examined: 10, pvt_read_pairs_examined: 20, secondary_or_supplementary_rds: // 10 pairs
+            0, unpaired_read_duplicates: 5, pvt_read_pair_duplicates: 4, pvt_read_pair_optical_duplicates: // 2 pairs
+            0, ..Default::default() },
         );
         // (2 * 2 + 5) / (2 * 10 + 10) = 9 / 30 = 0.3
         assert_eq!(stats.percent_duplication(), 0.3);
@@ -425,19 +452,49 @@ mod tests {
     #[test]
     fn test_percent_duplication_more_cases() {
         // Only unpaired reads, some duplicates
-        let stats1 = DuplicateStats::for_test(HashSet::new(), 100, 0, 0, 0, 10, 0, 0);
+        let stats1 = DuplicateStats::for_test(
+            HashSet::new(),
+            DuplicateCounts {
+                unpaired_reads_examined: 100,
+                unpaired_read_duplicates: 10,
+                ..Default::default()
+            },
+        );
         assert_eq!(stats1.percent_duplication(), 0.1);
 
         // Only paired reads, some duplicates
-        let stats2 = DuplicateStats::for_test(HashSet::new(), 0, 200, 0, 0, 0, 20, 0);
+        let stats2 = DuplicateStats::for_test(
+            HashSet::new(),
+            DuplicateCounts {
+                pvt_read_pairs_examined: 200,
+                pvt_read_pair_duplicates: 20,
+                ..Default::default()
+            },
+        );
         assert_eq!(stats2.percent_duplication(), 0.1);
 
         // No duplicates
-        let stats3 = DuplicateStats::for_test(HashSet::new(), 100, 200, 0, 0, 0, 0, 0);
+        let stats3 = DuplicateStats::for_test(
+            HashSet::new(),
+            DuplicateCounts {
+                unpaired_reads_examined: 100,
+                pvt_read_pairs_examined: 200,
+                ..Default::default()
+            },
+        );
         assert_eq!(stats3.percent_duplication(), 0.0);
 
         // All duplicates
-        let stats4 = DuplicateStats::for_test(HashSet::new(), 100, 200, 0, 0, 100, 200, 0);
+        let stats4 = DuplicateStats::for_test(
+            HashSet::new(),
+            DuplicateCounts {
+                unpaired_reads_examined: 100,
+                pvt_read_pairs_examined: 200,
+                unpaired_read_duplicates: 100,
+                pvt_read_pair_duplicates: 200,
+                ..Default::default()
+            },
+        );
         assert_eq!(stats4.percent_duplication(), 1.0);
     }
 
@@ -456,8 +513,10 @@ mod tests {
 
     #[test]
     fn test_estimated_library_size_duplicate_pairs_zero_error() {
-        let mut stats = DuplicateStats::default();
-        stats.pvt_read_pairs_examined = 2; // 1 pair
+        let stats = DuplicateStats {
+            pvt_read_pairs_examined: 2, // 1 pair
+            ..Default::default()
+        };
         let err = stats.estimated_library_size().unwrap_err();
         assert!(matches!(
             err,
@@ -470,9 +529,11 @@ mod tests {
 
     #[test]
     fn test_estimated_library_size_invalid_unique_pairs_error() {
-        let mut stats = DuplicateStats::default();
-        stats.pvt_read_pairs_examined = 2; // 1 pair
-        stats.pvt_read_pair_duplicates = 0; // 0 duplicates, so unique_read_pairs = 1
+        let stats = DuplicateStats {
+            pvt_read_pairs_examined: 2,  // 1 pair
+            pvt_read_pair_duplicates: 0, // 0 duplicates, so unique_read_pairs = 1
+            ..Default::default()
+        };
         // unique_read_pairs (1) >= read_pairs (1) should trigger error
         let err = stats.estimated_library_size().unwrap_err();
         assert!(matches!(
@@ -487,9 +548,11 @@ mod tests {
     #[test]
     fn test_estimated_library_size_valid_case() {
         // Example from Picard documentation
-        let mut stats = DuplicateStats::default();
-        stats.pvt_read_pairs_examined = 2000000; // 1,000,000 pairs
-        stats.pvt_read_pair_duplicates = 1000000; // 500,000 duplicates
+        let stats = DuplicateStats {
+            pvt_read_pairs_examined: 2000000,  // 1,000,000 pairs
+            pvt_read_pair_duplicates: 1000000, // 500,000 duplicates
+            ..Default::default()
+        };
         // unique_read_pairs = 1,000,000 - 500,000 = 500,000
         // read_pairs = 1,000,000
         // read_pair_duplicates = 500,000
@@ -557,8 +620,18 @@ mod tests {
 
     #[test]
     fn test_duplicatestats_as_json() {
-        let stats =
-            DuplicateStats::for_test(HashSet::from_iter(vec![*b"XT"]), 10, 100, 5, 2, 1, 10, 3);
+        let stats = DuplicateStats::for_test(
+            HashSet::from_iter(vec![*b"XT"]),
+            DuplicateCounts {
+                unpaired_reads_examined: 10,
+                pvt_read_pairs_examined: 100,
+                secondary_or_supplementary_rds: 5,
+                unmapped_reads: 2,
+                unpaired_read_duplicates: 1,
+                pvt_read_pair_duplicates: 10,
+                pvt_read_pair_optical_duplicates: 3,
+            },
+        );
 
         let json = stats.as_json().unwrap();
         assert_eq!(json["UNPAIRED_READS_EXAMINED"], 10);

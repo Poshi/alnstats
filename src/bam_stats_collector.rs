@@ -125,20 +125,21 @@ impl AddAssign<&Self> for BamStatsCollector {
 mod tests {
     use super::*;
     use crate::cli::Args;
+    use crate::duplicate_stats::DuplicateCounts;
 
     use clap::Parser;
     use std::collections::HashSet;
 
     #[test]
     fn test_new_no_stats() {
-        let args = Args::parse_from(&["bamstats", "-i", "test.bam"]);
+        let args = Args::parse_from(["bamstats", "-i", "test.bam"]);
         let collector = BamStatsCollector::new(&args, &StatsContext::default());
         assert!(collector.stats.is_empty());
     }
 
     #[test]
     fn test_new_with_metrics() {
-        let args = Args::parse_from(&["bamstats", "-i", "test.bam", "-m", "metrics.txt"]);
+        let args = Args::parse_from(["bamstats", "-i", "test.bam", "-m", "metrics.txt"]);
         let collector = BamStatsCollector::new(&args, &StatsContext::default());
         assert_eq!(collector.stats.len(), 1);
         assert!(
@@ -150,7 +151,7 @@ mod tests {
 
     #[test]
     fn test_new_with_yield() {
-        let args = Args::parse_from(&["bamstats", "-i", "test.bam", "--yield", "yield.txt"]);
+        let args = Args::parse_from(["bamstats", "-i", "test.bam", "--yield", "yield.txt"]);
         let collector = BamStatsCollector::new(&args, &StatsContext::default());
         assert_eq!(collector.stats.len(), 1);
         assert!(collector.stats.contains_key(&TypeId::of::<PEYieldStats>()));
@@ -158,7 +159,7 @@ mod tests {
 
     #[test]
     fn test_new_with_base_distribution() {
-        let args = Args::parse_from(&[
+        let args = Args::parse_from([
             "bamstats",
             "-i",
             "test.bam",
@@ -176,7 +177,7 @@ mod tests {
 
     #[test]
     fn test_new_with_insert_size() {
-        let args = Args::parse_from(&["bamstats", "-i", "test.bam", "--insert-size", "is.json"]);
+        let args = Args::parse_from(["bamstats", "-i", "test.bam", "--insert-size", "is.json"]);
         let collector = BamStatsCollector::new(&args, &StatsContext::default());
         assert_eq!(collector.stats.len(), 1);
         assert!(
@@ -188,7 +189,7 @@ mod tests {
 
     #[test]
     fn test_new_with_alignment_summary() {
-        let args = Args::parse_from(&[
+        let args = Args::parse_from([
             "bamstats",
             "-i",
             "test.bam",
@@ -206,7 +207,7 @@ mod tests {
 
     #[test]
     fn test_new_with_all_stats() {
-        let args = Args::parse_from(&[
+        let args = Args::parse_from([
             "bamstats",
             "-i",
             "test.bam",
@@ -227,7 +228,7 @@ mod tests {
 
     #[test]
     fn test_add_assign() {
-        let args = Args::parse_from(&[
+        let args = Args::parse_from([
             "bamstats",
             "-i",
             "test.bam",
@@ -239,14 +240,24 @@ mod tests {
         let mut collector1 = BamStatsCollector::new(&args, &StatsContext::default());
         let mut collector2 = BamStatsCollector::new(&args, &StatsContext::default());
 
-        let dup_stats1 =
-            DuplicateStats::for_test(HashSet::from_iter(vec![*b"XT"]), 0, 0, 0, 10, 0, 0, 0);
+        let dup_stats1 = DuplicateStats::for_test(
+            HashSet::from_iter(vec![*b"XT"]),
+            DuplicateCounts {
+                unmapped_reads: 10,
+                ..Default::default()
+            },
+        );
         collector1
             .stats
             .insert(TypeId::of::<DuplicateStats>(), Box::new(dup_stats1));
 
-        let dup_stats2 =
-            DuplicateStats::for_test(HashSet::from_iter(vec![*b"XT"]), 0, 0, 0, 20, 0, 0, 0);
+        let dup_stats2 = DuplicateStats::for_test(
+            HashSet::from_iter(vec![*b"XT"]),
+            DuplicateCounts {
+                unmapped_reads: 20,
+                ..Default::default()
+            },
+        );
         collector2
             .stats
             .insert(TypeId::of::<DuplicateStats>(), Box::new(dup_stats2));
@@ -262,10 +273,10 @@ mod tests {
 
     #[test]
     fn test_add_assign_panic() {
-        let args1 = Args::parse_from(&["bamstats", "-i", "test.bam", "-m", "metrics.txt"]);
+        let args1 = Args::parse_from(["bamstats", "-i", "test.bam", "-m", "metrics.txt"]);
         let mut collector1 = BamStatsCollector::new(&args1, &StatsContext::default());
 
-        let args2 = Args::parse_from(&[
+        let args2 = Args::parse_from([
             "bamstats",
             "-i",
             "test.bam",
@@ -281,7 +292,7 @@ mod tests {
 
     #[test]
     fn test_add_record() {
-        let args = Args::parse_from(&[
+        let args = Args::parse_from([
             "bamstats",
             "-i",
             "test.bam",
