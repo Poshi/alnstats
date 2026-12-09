@@ -1,12 +1,21 @@
+mod alignment_reader;
+mod alignment_summary_stats;
 mod bam_processor;
 mod bam_stats_collector;
+mod base_distribution_stats;
 mod cigar_ext;
 mod cli;
 mod constants;
 mod duplicate_stats;
 mod error;
+mod histogram;
+mod insert_size_stats;
 mod math;
+mod mean_quality_by_cycle_stats;
+mod quality_distribution_stats;
+mod record_view;
 mod statistic;
+mod stats_context;
 mod writer;
 mod yield_stats;
 

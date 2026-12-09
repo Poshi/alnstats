@@ -32,6 +32,11 @@ pub enum StatisticKind {
     YieldPE,
     YieldSE,
     Duplicate,
+    BaseDistributionByCycle,
+    MeanQualityByCycle,
+    QualityScoreDistribution,
+    InsertSize,
+    AlignmentSummary,
 }
 
 /// Frequency of user updates

@@ -15,6 +15,9 @@ pub enum AppError {
         read_pair_duplicates: i64,
     },
 
+    #[error("Reference error: {0}")]
+    Reference(String),
+
     #[error("Invalid values for pairs and unique pairs: {read_pairs}, {unique_read_pairs}")]
     InvalidValues {
         read_pairs: u64,
