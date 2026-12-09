@@ -44,12 +44,16 @@ const MAX_ADAPTER_ERRORS: usize = 1;
 /// Pair orientations not considered chimeric (Picard default).
 const EXPECTED_ORIENTATIONS: [PairOrientation; 1] = [PairOrientation::FR];
 
-/// Default adapters used by Picard (Illumina single end, paired end and indexed).
+/// Default adapters of Picard 3.5.0 (`AdapterUtility.DEFAULT_ADAPTER_SEQUENCE`):
+/// the 5' and 3' adapters of the Illumina single end, paired end and indexed pairs.
 const ADAPTERS: [&[u8]; 6] = [
-    b"AATGATACGGCGACCACCGACAGGTTCAGAGTTCTACAGTCCGACG",
-    b"ATCTCGTATGCCGTCTTCTGCTTG",
+    // SINGLE_END
+    b"AATGATACGGCGACCACCGAGATCTACACTCTTTCCCTACACGACGCTCTTCCGATCT",
+    b"AGATCGGAAGAGCTCGTATGCCGTCTTCTGCTTG",
+    // PAIRED_END
     b"AATGATACGGCGACCACCGAGATCTACACTCTTTCCCTACACGACGCTCTTCCGATCT",
     b"AGATCGGAAGAGCGGTTCAGCAGGAATGCCGAGACCGATCTCGTATGCCGTCTTCTGCTTG",
+    // INDEXED
     b"AATGATACGGCGACCACCGAGATCTACACTCTTTCCCTACACGACGCTCTTCCGATCT",
     b"AGATCGGAAGAGCACACGTCTGAACTCCAGTCACNNNNNNNNATCTCGTATGCCGTCTTCTGCTTG",
 ];
@@ -938,6 +942,22 @@ mod tests {
         assert!(is_adapter_sequence(
             &[b"TTTTTTTTTT".as_slice(), &read].concat(),
             true
+        ));
+    }
+
+    #[test]
+    fn test_default_adapters_match_picard_3_5_0() {
+        // 3' adapter of the Picard 3.5.0 SINGLE_END pair
+        assert!(is_adapter_sequence(b"AGATCGGAAGAGCTCGTATGCCGT", false));
+        assert!(is_adapter_sequence(
+            &reverse_complement(b"GAGCTCGTATGCCGTCTTCT"),
+            false
+        ));
+        // Single end adapters of older Picard versions are no longer used
+        assert!(!is_adapter_sequence(b"CAGGTTCAGAGTTCTACAGTCC", false));
+        assert!(!is_adapter_sequence(
+            &reverse_complement(b"CAGGTTCAGAGTTCTACAGTCC"),
+            false
         ));
     }
 
