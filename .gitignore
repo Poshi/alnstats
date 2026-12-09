@@ -1,8 +1,15 @@
 /target
-/test_data
+/test_data/*
 *.sam
 *.bam
 *.cram
 *.json
 *.fasta
 *.fai
+
+# Small test files used by the unit tests
+!/test_data/test.1650.bam
+!/test_data/test.small.bam
+!/test_data/test.small.cram
+!/test_data/test.small.fasta
+!/test_data/test.small.fasta.fai

@@ -611,7 +611,7 @@ mod tests {
             "-i",
             input,
             "-f",
-            "test_data/hsapiens.GRCh38.hl.fasta",
+            "test_data/test.small.fasta",
             "-t",
             threads,
             "--base-distribution",
