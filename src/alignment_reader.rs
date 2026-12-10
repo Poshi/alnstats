@@ -161,7 +161,7 @@ mod tests {
             Format::Bam
         );
         assert_eq!(
-            detect_format(Path::new("test_data/test.cram")).unwrap(),
+            detect_format(Path::new("test_data/test.small.cram")).unwrap(),
             Format::Cram
         );
         assert_eq!(

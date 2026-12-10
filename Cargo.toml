@@ -1,13 +1,12 @@
 [package]
 name = "alnstats"
-version = "0.1.1"
+version = "0.2.0"
 authors = ["Jordi Camps Puchades <jcamps@gmail.com>"]
 edition = "2024"
 default-run = "alnstats"
 description = "A high-performance command-line tool designed to calculate yield and duplicate statistics from BAM, SAM, or CRAM alignment files"
 license = "GPL-3.0-or-later"
 readme = "README.md"
-homepage = "https://github.com/Poshi/alnstats"
 documentation = "https://github.com/Poshi/alnstats"
 repository = "https://github.com/Poshi/alnstats"
 
