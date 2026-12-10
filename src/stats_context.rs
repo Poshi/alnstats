@@ -335,6 +335,9 @@ mod tests {
         assert_eq!(reader.load(b"chr2").unwrap().unwrap(), b"TTTTGGGG");
         assert!(reader.load(b"chr3").unwrap().is_none());
 
+        // Close the file first: on NFS, removing an open file leaves a .nfsXXXX
+        // placeholder behind and the directory cannot be removed
+        drop(reader);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
